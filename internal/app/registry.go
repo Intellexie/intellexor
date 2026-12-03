@@ -83,6 +83,9 @@ func registryFor(i *Instance) *tool.Registry {
 		cronTool,
 		tool.AttachTool{},
 	)
+	// MCP tools come and go as servers connect in the background; the
+	// registry resolves them dynamically at Defs/run time.
+	r.SetDynamic(mcpDynamic(i))
 	regInst[i] = r
 	return r
 }
@@ -99,6 +102,7 @@ func subagentInfos(i *Instance) []tool.AgentInfo {
 
 func activeToolNames(dir string, agent AgentDef) []string {
 	names := []string{"invalid"}
+	dir = absDir(dir)
 	merged := config.Merge(dir)
 	disabled := map[string]bool{}
 	for _, d := range merged.DisabledTools {
@@ -134,7 +138,24 @@ func activeToolNames(dir string, agent AgentDef) []string {
 		}
 		names = filtered
 	}
+	// MCP tools: every tool advertised by a connected server, qualified as
+	// "<server>_<tool>". disabled_tools entries match the qualified name.
+	if inst := instanceForDirectory(absDir(dir)); inst != nil && inst.MCP != nil {
+		for _, n := range inst.MCP.ToolNames() {
+			if !disabled[n] {
+				names = append(names, n)
+			}
+		}
+	}
 	return names
+}
+
+func absDir(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return dir
+	}
+	return abs
 }
 
 func toolNamesForModel(modelID string, names []string, allowApplyPatch bool) []string {

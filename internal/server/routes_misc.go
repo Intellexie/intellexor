@@ -399,7 +399,33 @@ func filepathFromPatch(patch string) string {
 }
 
 func (s *Server) listMCP(w http.ResponseWriter, r *http.Request) *apiError {
-	writeJSON(w, 200, map[string]any{})
+	in := s.Instance(directoryOf(r))
+	if in.MCP == nil {
+		writeJSON(w, 200, map[string]any{})
+		return nil
+	}
+	out := map[string]any{}
+	for _, srv := range in.MCP.Info() {
+		out[srv.Name] = srv
+	}
+	writeJSON(w, 200, out)
+	return nil
+}
+
+// postMCPReconnect drops and re-establishes one MCP server connection
+// (useful after a failed start or a config edit).
+func (s *Server) postMCPReconnect(w http.ResponseWriter, r *http.Request) *apiError {
+	in := s.Instance(directoryOf(r))
+	if in.MCP == nil {
+		return notFound("MCP is not available")
+	}
+	name := r.PathValue("name")
+	if !in.MCP.Reconnect(name, func() {
+		in.Hub.Publish("mcp.updated", map[string]any{"directory": in.Directory})
+	}) {
+		return notFound("MCP server not found: " + name)
+	}
+	writeTrue(w)
 	return nil
 }
 

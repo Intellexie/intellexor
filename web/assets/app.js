@@ -832,6 +832,11 @@ function handleEvent(ev) {
       // in the header, tabs and sidebar
       loadAlarms().catch(() => {});
       break;
+    case "mcp.updated":
+      // an MCP server connected, failed or was reconfigured — refresh the
+      // settings dialog if it is open on the MCP page
+      if (S.settingsMCPReload) S.settingsMCPReload();
+      break;
     case "session.diff":
       break;
     default:
@@ -6380,6 +6385,62 @@ function openCronModal(j) {
 const composerDrafts = new Map(); // sessionID -> unsent text
 const composerFiles = new Map(); // sessionID -> [{type, mime, url, filename}]
 
+// Sent-prompt history (newest last), like a shell. ArrowUp/ArrowDown walk it
+// when the caret sits on the composer's first/last line; typing resets the
+// navigation. In-memory only — a reload starts fresh.
+const promptHistory = [];
+let historyIndex = -1; // position while navigating; -1 = not navigating
+let historyStash = ""; // draft being edited before history navigation started
+
+function pushPromptHistory(text) {
+  if (!text) return;
+  if (promptHistory[promptHistory.length - 1] === text) return; // no consecutive dupes
+  promptHistory.push(text);
+  if (promptHistory.length > 200) promptHistory.shift();
+}
+
+function resetPromptHistoryNav() {
+  historyIndex = -1;
+  historyStash = "";
+}
+
+// True when there is no "\n" before the caret — the caret is on the top line.
+function caretOnFirstLine(ta) {
+  return ta.value.slice(0, ta.selectionStart).indexOf("\n") === -1;
+}
+
+// True when there is no "\n" after the caret — the caret is on the last line.
+function caretOnLastLine(ta) {
+  return ta.value.slice(ta.selectionEnd).indexOf("\n") === -1;
+}
+
+// Step through prompt history. dir -1 = older (ArrowUp), 1 = newer (ArrowDown).
+// Going past the newest entry restores the draft that was being edited.
+function promptHistoryNav(ta, dir) {
+  if (!promptHistory.length) return;
+  if (historyIndex === -1) {
+    if (dir === -1) {
+      historyStash = ta.value;
+      historyIndex = promptHistory.length - 1;
+    } else return; // nothing newer than the current draft
+  } else {
+    const next = historyIndex + dir;
+    if (next < 0) return; // already at the oldest entry
+    historyIndex = next >= promptHistory.length ? -1 : next;
+  }
+  const text = historyIndex === -1 ? historyStash : promptHistory[historyIndex];
+  ta.value = text;
+  setComposerDraft(text);
+  autosize(ta);
+  if (text.startsWith("!")) ta.classList.add("shell-mode");
+  else ta.classList.remove("shell-mode");
+  renderCmdMenu(ta);
+  // Up parks the caret on the first line, Down on the last — so repeated
+  // presses keep walking in the same direction.
+  if (dir === -1) ta.setSelectionRange(0, 0);
+  else ta.setSelectionRange(text.length, text.length);
+}
+
 function draftKey() {
   return S.current || "";
 }
@@ -6402,6 +6463,7 @@ function currentAttachments() {
 // can edit and resend it).
 function setComposerText(text) {
   setComposerDraft(text);
+  resetPromptHistoryNav();
   const ta = $("#composer-region textarea");
   if (ta) {
     ta.value = text;
@@ -6486,6 +6548,7 @@ function buildComposerRegion(region) {
   ta.value = composerDraft();
   ta.oninput = () => {
     setComposerDraft(ta.value);
+    resetPromptHistoryNav();
     autosize(ta);
     if (ta.value.startsWith("!")) ta.classList.add("shell-mode");
     else ta.classList.remove("shell-mode");
@@ -6501,6 +6564,22 @@ function buildComposerRegion(region) {
         return;
       }
       if (e.key === "Escape") { e.preventDefault(); closeCmdMenu(); return; }
+    }
+    // Prompt history: Up/Down recall sent prompts, but only when the caret is
+    // on the top/bottom line — otherwise they move the caret as usual. If
+    // there is nothing to navigate to, fall through to the default behaviour
+    // (which also keeps the textarea's own scrolling working).
+    if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.isComposing) {
+      if (e.key === "ArrowUp" && caretOnFirstLine(ta) && (historyIndex !== -1 || promptHistory.length)) {
+        e.preventDefault();
+        promptHistoryNav(ta, -1);
+        return;
+      }
+      if (e.key === "ArrowDown" && caretOnLastLine(ta) && historyIndex !== -1) {
+        e.preventDefault();
+        promptHistoryNav(ta, 1);
+        return;
+      }
     }
     if (e.key === "Tab" && !e.isComposing) {
       // cycle agents: Tab forward, Shift+Tab backward
@@ -6628,7 +6707,8 @@ async function doSend() {
   setComposerDraft("");
   const parts = [];
   if (text) parts.push({ type: "text", text });
-  for (const a of currentAttachments()) parts.push(a);
+  const atts = currentAttachments().slice(); // kept so a failed send can restore them
+  for (const a of atts) parts.push(a);
   composerFiles.delete(draftKey());
   // The composer is no longer rebuilt on session.status (that rebuild wiped
   // focus, caret and the slash menu) — so nothing else syncs the DOM with the
@@ -6664,10 +6744,32 @@ async function doSend() {
     }
     await refreshSession(sid);
     renderSidebar();
+    pushPromptHistory(text);
+    resetPromptHistoryNav();
     const ta = $("#composer-region textarea");
     if (ta) { ta.focus(); ta.selectionStart = ta.selectionEnd = 0; }
   } catch (e) {
     toast(e.message || String(e), true);
+    // Nothing was sent — give the prompt (and attachments) back instead of
+    // making the user retype it. Only if the box is still empty: the user may
+    // have started typing something else while the request was in flight.
+    if (!composerDraft()) {
+      setComposerDraft(text);
+      if (atts.length && !currentAttachments().length) composerFiles.set(draftKey(), atts);
+      const box = $("#composer-region textarea");
+      if (box && !box.value) {
+        box.value = text;
+        autosize(box);
+        if (text.startsWith("!")) box.classList.add("shell-mode");
+        renderCmdMenu(box);
+        box.focus();
+        box.selectionStart = box.selectionEnd = box.value.length;
+      }
+      if (atts.length) {
+        const chips = $("#attach-row");
+        if (chips) renderAttachChips(chips);
+      }
+    }
   }
 }
 
@@ -7439,6 +7541,7 @@ const SETTINGS_PAGES = [
   { id: "general", label: "General" },
   { id: "providers", label: "Providers" },
   { id: "agents", label: "Agents" },
+  { id: "mcp", label: "MCP" },
 ];
 
 // Tool groups offered in the new-agent form; the keys map to opencode's
@@ -7469,6 +7572,7 @@ function openSettings(page) {
     if (id === "providers") renderSettingsProviders(content, show);
     else if (id === "agents") renderSettingsAgents(content, show);
     else if (id === "models") renderSettingsModels(content, show, arg);
+    else if (id === "mcp") renderSettingsMCP(content);
     else renderSettingsGeneral(content);
   };
 
@@ -7748,11 +7852,256 @@ function openProviderForm(onSaved, existing) {
   });
 }
 
+/* ---------- MCP settings page ---------- */
+
+// MCP server status colors, mirroring opencode's status model.
+const MCP_STATUS_COLORS = {
+  connected: "#22c55e",
+  connecting: "#eab308",
+  failed: "#ef4444",
+  disabled: "#9ca3af",
+};
+
+// MCP page: servers from the "mcp" config section (opencode-compatible)
+// merged with live connection state from GET /mcp. Tools are listed per
+// server; failed servers offer a reconnect.
+function renderSettingsMCP(content) {
+  const head = el("div", "set-page-head");
+  head.appendChild(el("h3", "set-h", "MCP servers"));
+  const addBtn = el("button", "btn primary", "Add MCP server");
+  head.appendChild(addBtn);
+  content.appendChild(head);
+  content.appendChild(el("div", "m-sub", "Configured in the \"mcp\" section of your config files (opencode-compatible). Tools are exposed to the model as <server>_<tool>."));
+
+  const list = el("div", "set-list", '<div class="set-empty">Loading…</div>');
+  content.appendChild(list);
+
+  let live = {};
+  const load = async () => {
+    S.settingsMCPReload = load;
+    let entries;
+    try {
+      const [data, status] = await Promise.all([fetchConfigEntries(), get("/mcp").catch(() => ({}))]);
+      entries = data.mcp || {};
+      live = status || {};
+    } catch (e) {
+      list.innerHTML = "";
+      list.appendChild(el("div", "set-empty", "Failed to load config: " + esc(e.message || String(e))));
+      return;
+    }
+    list.innerHTML = "";
+    const ids = Object.keys(entries).sort();
+    if (!ids.length) {
+      list.appendChild(el("div", "set-empty", "No MCP servers configured yet."));
+      return;
+    }
+    for (const id of ids) {
+      const e = entries[id];
+      const cfg = e.config || {};
+      const st = (live[id] && live[id].status) || {};
+      const statusName = cfg.enabled === false || cfg.disabled === true ? "disabled" : (st.status || "connecting");
+      const tools = (live[id] && live[id].tools) || [];
+
+      const item = el("div", "set-item");
+      const top = el("div", "si-head");
+      const dot = el("span", "agent-dot");
+      dot.style.background = MCP_STATUS_COLORS[statusName] || "#9ca3af";
+      dot.title = statusName + (st.error ? ": " + st.error : "");
+      top.append(dot, el("div", "si-name", esc(id)));
+      top.appendChild(el("span", "si-badge", esc(cfg.type || "?")));
+      top.appendChild(el("span", "si-badge", esc(statusName)));
+      if (tools.length) top.appendChild(el("span", "si-badge", tools.length + " tool" + (tools.length === 1 ? "" : "s")));
+      top.appendChild(el("span", "si-spacer"));
+
+      const recon = el("button", "btn secondary si-btn", "Reconnect");
+      recon.style.display = statusName === "disabled" ? "none" : "";
+      recon.onclick = async () => {
+        try {
+          await api("POST", `/mcp/${encodeURIComponent(id)}/reconnect`);
+          toast("Reconnecting " + id + "…");
+          setTimeout(load, 800);
+        } catch (err) { toast(err.message || String(err), true); }
+      };
+
+      const editBtn = el("button", "btn secondary si-btn", "Edit");
+      editBtn.onclick = () => openMCPForm(load, { id, entry: cfg, file: e.file });
+
+      const rm = el("button", "icon-btn", ICONS.trash);
+      rm.title = "Remove MCP server";
+      rm.onclick = async () => {
+        if (!(await confirmModal("Remove MCP server", `Remove "${id}" from ${e.file}?`, "Remove"))) return;
+        try {
+          await del(`/config/mcp/${encodeURIComponent(id)}?file=${encodeURIComponent(e.file)}`);
+          toast("MCP server removed");
+          load();
+        } catch (err) {
+          toast(err.message || String(err), true);
+        }
+      };
+      top.append(recon, editBtn, rm);
+      item.appendChild(top);
+
+      const detail = cfg.type === "local"
+        ? "command: " + (cfg.command || []).join(" ")
+        : "url: " + (cfg.url || "");
+      item.appendChild(el("div", "si-sub", esc(detail)));
+      if (st.error) item.appendChild(el("div", "si-sub", "error: " + esc(st.error)));
+      if (tools.length) {
+        const tl = el("div", "si-sub", "");
+        tl.textContent = "tools: " + tools.map((t) => id + "_" + t.name).join(", ");
+        item.appendChild(tl);
+      }
+      const file = el("div", "si-file", esc(e.file));
+      file.title = e.file;
+      item.appendChild(file);
+      list.appendChild(item);
+    }
+  };
+  load();
+  addBtn.onclick = () => openMCPForm(load);
+}
+
+// Add/edit an MCP server entry. `existing` is {id, entry, file} when
+// editing. The entry is the raw config object, so opencode-only fields
+// survive the round-trip.
+function openMCPForm(onSaved, existing) {
+  const editing = !!(existing && existing.id);
+  openModal(editing ? "Edit MCP server" : "Add MCP server", (modal, ov) => {
+    const idIn = el("input");
+    idIn.type = "text";
+    idIn.placeholder = "Server name, e.g. bridge0";
+    idIn.value = editing ? existing.id : "";
+    if (editing) idIn.disabled = true;
+
+    const typeSel = el("select", "m-select");
+    for (const t of ["remote", "local"]) {
+      const o = el("option");
+      o.value = t;
+      o.textContent = t + (t === "remote" ? " (streamable HTTP)" : " (stdio command)");
+      typeSel.appendChild(o);
+    }
+    typeSel.value = editing ? (existing.entry.type || "remote") : "remote";
+
+    const urlIn = el("input");
+    urlIn.type = "text";
+    urlIn.placeholder = "https://localhost:8080/mcp/v1/server";
+    urlIn.value = editing ? existing.entry.url || "" : "";
+
+    const headersIn = el("textarea", "m-textarea resizable");
+    headersIn.rows = 3;
+    headersIn.placeholder = "One header per line:\nAuthorization: Bearer xxxxx";
+    headersIn.value = Object.entries(existing?.entry?.headers || {}).map(([k, v]) => k + ": " + v).join("\n");
+
+    const cmdIn = el("input");
+    cmdIn.type = "text";
+    cmdIn.placeholder = "Command + args, e.g. npx -y @modelcontextprotocol/server-filesystem /tmp";
+    cmdIn.value = editing ? (existing.entry.command || []).join(" ") : "";
+
+    const envIn = el("textarea", "m-textarea resizable");
+    envIn.rows = 2;
+    envIn.placeholder = "One VAR=value per line";
+    envIn.value = Object.entries(existing?.entry?.environment || {}).map(([k, v]) => k + "=" + v).join("\n");
+
+    const enabledIn = el("input");
+    enabledIn.type = "checkbox";
+    enabledIn.checked = editing ? !(existing.entry.enabled === false || existing.entry.disabled === true) : true;
+
+    const fileSel = el("select", "m-select");
+    if (editing) {
+      fileSel.disabled = true;
+      const o = el("option");
+      o.value = existing.file;
+      o.textContent = existing.file;
+      fileSel.appendChild(o);
+    } else {
+      fillConfigFileSelect(fileSel).catch(() => {});
+    }
+
+    const localRows = [
+      setField("Command", cmdIn, "Spawned with stdio transport; working directory is the project."),
+      setField("Environment", envIn, "Extra environment variables for the spawned command."),
+    ];
+    const remoteRows = [setField("URL", urlIn), setField("Headers", headersIn, "Sent with every request (e.g. Authorization).")];
+    const syncType = () => {
+      for (const r of localRows) r.style.display = typeSel.value === "local" ? "" : "none";
+      for (const r of remoteRows) r.style.display = typeSel.value === "remote" ? "" : "none";
+    };
+    typeSel.onchange = syncType;
+
+    const err = el("div", "set-form-err");
+    const save = el("button", "btn primary", editing ? "Save changes" : "Save server");
+    const cancel = el("button", "btn ghost", "Cancel");
+    cancel.onclick = () => ov.remove();
+    const commit = async () => {
+      const id = editing ? existing.id : idIn.value.trim();
+      if (!id) { err.textContent = "Server name is required."; idIn.focus(); return; }
+      if (!fileSel.value) { err.textContent = "No config file available."; return; }
+      // start from the stored entry so opencode-only fields survive
+      const entry = editing ? JSON.parse(JSON.stringify(existing.entry || {})) : {};
+      entry.type = typeSel.value;
+      if (entry.type === "remote") {
+        const url = urlIn.value.trim();
+        if (!url) { err.textContent = "URL is required for remote servers."; urlIn.focus(); return; }
+        entry.url = url;
+        const headers = {};
+        for (const line of headersIn.value.split("\n")) {
+          const i = line.indexOf(":");
+          if (i > 0) headers[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+        }
+        if (Object.keys(headers).length) entry.headers = headers; else delete entry.headers;
+        delete entry.command;
+        delete entry.environment;
+      } else {
+        const cmd = cmdIn.value.trim().split(/\s+/).filter(Boolean);
+        if (!cmd.length) { err.textContent = "Command is required for local servers."; cmdIn.focus(); return; }
+        entry.command = cmd;
+        const env = {};
+        for (const line of envIn.value.split("\n")) {
+          const i = line.indexOf("=");
+          if (i > 0) env[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+        }
+        if (Object.keys(env).length) entry.environment = env; else delete entry.environment;
+        delete entry.url;
+        delete entry.headers;
+      }
+      if (enabledIn.checked) { delete entry.enabled; delete entry.disabled; }
+      else entry.enabled = false;
+      save.disabled = true;
+      try {
+        await api("PUT", "/config/mcp/" + encodeURIComponent(id), { file: fileSel.value, entry });
+        ov.remove();
+        toast("MCP server " + id + " saved");
+        if (onSaved) onSaved();
+      } catch (e) {
+        save.disabled = false;
+        err.textContent = e.message || String(e);
+      }
+    };
+    save.onclick = commit;
+    for (const inp of [idIn, urlIn, cmdIn]) {
+      inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); commit(); } });
+    }
+    modal.append(
+      setField("Name", idIn, 'The key under "mcp" in the config file.'),
+      setField("Type", typeSel),
+      ...remoteRows,
+      ...localRows,
+      setField("Enabled", enabledIn, "Disabled servers stay in the config but are not connected."),
+      setField("Config file", fileSel, editing ? undefined : "Which config file to save this server into."),
+      err
+    );
+    syncType();
+    const actions = el("div", "m-actions");
+    actions.append(cancel, save);
+    modal.appendChild(actions);
+    setTimeout(() => (editing ? urlIn : idIn).focus(), 0);
+  });
+}
+
 // Models page: reached per provider via "Configure models". Lists the
 // models configured for the provider (straight from the config files) and
 // allows adding, editing and removing them.
-function renderSettingsModels(content, show, providerID) {
-  const back = el("button", "btn ghost si-back", "← Providers");
+function renderSettingsModels(content, show, providerID) {  const back = el("button", "btn ghost si-back", "← Providers");
   back.onclick = () => show("providers");
   content.appendChild(back);
 

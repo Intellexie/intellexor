@@ -9,6 +9,7 @@ import (
 
 	"github.com/Intellexie/intellexor/internal/bus"
 	"github.com/Intellexie/intellexor/internal/config"
+	"github.com/Intellexie/intellexor/internal/mcp"
 	"github.com/Intellexie/intellexor/internal/permission"
 	"github.com/Intellexie/intellexor/internal/question"
 	"github.com/Intellexie/intellexor/internal/session"
@@ -22,6 +23,7 @@ type Instance struct {
 	Mgr       *session.Manager
 	Perms     *permission.Service
 	Quest     *question.Service
+	MCP       *mcp.Manager
 	mu        sync.Mutex
 	statuses  map[string]StatusInfo
 	locks     map[string]*sync.Mutex
@@ -81,6 +83,11 @@ func New(dir string) *Instance {
 		locks:     map[string]*sync.Mutex{},
 		cancels:   map[string]context.CancelFunc{},
 	}
+	// MCP servers connect in the background; every status change is
+	// broadcast so connected clients refresh the settings dialog.
+	inst.MCP = mcp.NewManager(abs, func() {
+		hub.Publish("mcp.updated", map[string]any{"directory": abs})
+	})
 	registerInstance(inst)
 	return inst
 }

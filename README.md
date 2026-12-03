@@ -397,6 +397,33 @@ default — this covers vLLM, one-api, OpenRouter, Ollama, etc:
   worktree), rejecting sends it back to in-progress with the findings as
   the next prompt. Provider failures (429/5xx) are retried once, then the
   card is marked blocked with the error.
+- `mcp` configures **MCP servers** (opencode-compatible — both the legacy
+  `"enabled"` flag and the newer `"disabled"` flag work; servers are on
+  unless explicitly turned off). `"local"` servers are spawned and spoken to
+  over stdio, `"remote"` servers use streamable HTTP (headers are sent with
+  every request, the `MCP-Session-Id` is echoed). Every tool a connected
+  server advertises is offered to the model as `<server>_<tool>` and can be
+  excluded per agent via `disabled_tools`. Servers are managed in the web
+  UI under Settings → MCP (backed by `GET /mcp`,
+  `PUT/DELETE /config/mcp/:name`, `POST /mcp/:name/reconnect`).
+
+```json
+{
+  "mcp": {
+    "bridge0": {
+      "type": "remote",
+      "url": "https://localhost:8080/mcp/v1/server",
+      "headers": { "Authorization": "Bearer xxxxx" },
+      "enabled": true
+    },
+    "fs": {
+      "type": "local",
+      "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+    }
+  }
+}
+```
+
 
 ## HTTP API
 

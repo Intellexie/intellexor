@@ -640,6 +640,48 @@ All alarm mutations broadcast **`alarm.updated`** `{ "directory": "..." }` on ev
 }
 ```
 
+### 8.4 MCP servers
+
+MCP servers are configured in the `"mcp"` section of config files, **opencode-compatible** (both the legacy `enabled` flag and the newer `disabled` flag are honored; a server is on unless explicitly turned off):
+
+```jsonc
+{
+  "mcp": {
+    "bridge0": {
+      "type": "remote",
+      "url": "https://localhost:8080/mcp/v1/server",
+      "headers": { "Authorization": "Bearer xxxxx" },
+      "enabled": true
+    },
+    "fs": {
+      "type": "local",
+      "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+      "environment": { "FOO": "bar" },   // optional, passed to the spawned process
+      "cwd": "sub/dir"                   // optional, relative to the instance directory
+    }
+  }
+}
+```
+
+Servers connect in the background when the instance is created (stdio for `local`, streamable HTTP for `remote`, with the `MCP-Session-Id` header echoed). Every tool a connected server advertises is offered to the model as `<server>_<tool>` (opencode's namespaced naming); `disabled_tools` entries match the qualified name.
+
+- `GET /mcp` → `{ "<name>": ServerInfo }` where
+
+```jsonc
+// ServerInfo
+{
+  "name": "bridge0",
+  "type": "remote" | "local",
+  "status": { "status": "connected" | "connecting" | "failed" | "disabled", "error"?: "..." },
+  "tools": [ { "name": "...", "description"?: "...", "inputSchema"?: {...} } ]
+}
+```
+
+- `POST /mcp/{name}/reconnect` → `true` — drops and re-establishes one connection (unknown name → **404**).
+- `PUT /config/mcp/{name}` — body `{ "file": "<config path>", "entry": {...} }` — writes one `mcp` entry (`entry.type` must be `"local"` with a non-empty `command` array, or `"remote"` with a `url`; unknown fields pass through) and reconnects it. **200** `true`.
+- `DELETE /config/mcp/{name}?file=<path>` → `true` — removes the entry and drops its connection.
+- `GET /config/entries` also returns `"mcp": {name: {file, config}}` (see §8.2) so clients can show which file defines each server.
+
 ---
 
 ## 9. HTTP API — Projects (workspaces)
@@ -687,7 +729,7 @@ Working directories with their own sessions/config, exposed in **opencode's `Pro
   Built-ins (`native: true`): `build` (default, `#034cff`), `plan` (read-only, `#a753ae`), `review` (review-stage findings, read-only, `#b7791f`), `orchestrator` (board/cron coordination, `#0d9f6f`), `general` (subagent, `#2090f5`), `explore` (subagent, `#fcb239`).
   The list is sorted by `order` (built-ins 0/10/20/30/40; config agents default to 1000). A config `agent` entry with a built-in name overrides that agent's fields — including `order`, so built-ins can be repositioned or resequenced from config. Config-defined agents (`native: false`) without an explicit `order` come after the built-ins (ties keep name order). `model` is the agent's `provider/model` override — a run with that agent uses it over the config default (explicit per-request/session selections still win). Requesting an unknown agent name errors (`unknown agent "x"`) instead of silently running as `build`.
 - `GET /command` → `[ { "name", "description", "source": "command", "template", "hints": [] } ]` — built-ins `init`, `review`, `compact` plus config-defined commands.
-- `GET /mcp` → `{}`; `GET /skill`, `GET /lsp`, `GET /formatter` → `[]` (stubs)
+- `GET /mcp` — live MCP server state (see §8.4); `GET /skill`, `GET /lsp`, `GET /formatter` → `[]` (stubs)
 - `GET /file?path=<dir>&dirs=1` → `[ { "name", "path", "absolute", "type": "file"|"directory", "ignored": false } ]` (`.git`/`node_modules` marked `ignored: true` but still listed)
 - `GET /file/content?path=<file>` → `{ "type": "text", "content": "..." }` (relative paths resolve against the instance directory)
 - `GET /attachment/{id}` → serves a file the agent sent to the user via the **attach** tool, from `<DataDir>/attachments/`. `{id}` is the stored name (`<8 hex>_<basename>`); the original basename is recovered by stripping the prefix and used in `Content-Disposition`. Images and text/code files are served **inline** with a sniffed mime type; anything else — and any request with `?download=1` — gets `Content-Disposition: attachment`. `?format=base64` returns `{ "name", "mime", "data" }` (base64 body) instead of the raw bytes — the desktop webview uses this because its Api bridge returns string bodies only. Responses carry `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox` (untrusted content must not script the app origin). Unknown ids → 404; ids containing `/`, `\` or `..` → 400.
@@ -742,6 +784,7 @@ First frame on connect: `server.connected` `{}`. Heartbeat every 10 s: `server.h
 | `board.updated` | `{ "directory" }` | no card payload — re-fetch `GET /board`. Fired on every board mutation **and** on card live-status changes (running/waiting/blocked, usage snapshots), so it can arrive frequently while cards run |
 | `cron.updated` | `{ "directory" }` | re-fetch `GET /cron` |
 | `alarm.updated` | `{ "directory" }` | re-fetch `GET /alarm` |
+| `mcp.updated` | `{ "directory" }` | an MCP server connected, failed or was reconfigured — re-fetch `GET /mcp` |
 
 **Client rendering model:** maintain state from REST, then apply events: `message.part.delta` appends to the streaming text buffer; `message.part.updated` upserts the authoritative part; `message.updated` upserts message metadata (cost/tokens/finish/error); `session.updated` refreshes the session record (context usage, title, status).
 
@@ -910,6 +953,7 @@ The server **never** sends `fs/*` or `terminal/*` requests.
 | `GET/POST /project`, `GET /project/current`, `PATCH /project/{id}` | projects (workspaces) |
 | `GET /path`, `GET /vcs`, `/vcs/status`, `/vcs/diff`, `/vcs/diff/raw` | paths & git |
 | `GET /agent`, `GET /command`, `GET /mcp` | agents, commands, mcp |
+| `POST /mcp/{name}/reconnect`, `PUT/DELETE /config/mcp/{name}` | mcp reconnect & config editing (`?file=` on DELETE) |
 | `GET /file`, `GET /file/content` | file browser |
 | `GET /attachment/{id}` | files the agent sent via the attach tool |
 | `GET /doc` | OpenAPI stub |
@@ -1051,12 +1095,13 @@ All docks render **above the composer**, only for the current session or its tas
 
 ### 15.10 Settings / config UI
 
-Two-pane modal (side nav: **General / Providers / Agents**; Models reached per-provider):
+Two-pane modal (side nav: **General / Providers / Agents / MCP**; Models reached per-provider):
 
 - **General:** color scheme segmented control (system/light/dark); animated-background on/off; server version from `GET /global/health`.
 - **Providers:** list from `GET /config/entries` (name, model count, type badge, file path). Add/Edit form: ID, type (`@ai-sdk/openai-compatible`), display name, endpoint URL (`options.baseURL`), API key (`options.apiKey`), target config file (`GET /config/files`; default to the closest existing project file). Save: `PUT /config/provider/{id} {file, entry}` (whole-entry replace; preserve unknown fields). Remove: `DELETE /config/provider/{id}?file=…` with confirm.
 - **Models:** per-provider list with capability badges (tools/reasoning/attachments/temperature) and limits. Add/Edit: model ID, name, capability checkboxes, context/output limits → `PUT /config/provider/{id}/model/{mid} {file, entry}`; `DELETE …?file=…`.
 - **Agents:** one unified list in effective order (from `GET /agent`, which is sorted by `order`), covering built-ins (badged `built-in`, or `built-in override` when a config entry exists), config-defined agents and hidden ones. Reorder with ↑/↓ buttons → `POST /config/agent-order {file, agents: [names…]}` (a config-file select picks where pure built-ins get their `{order}` entries); the composer dropdown and Tab cycle follow the same order. Edit (including built-ins): name (fixed), description, model (`provider/model`), mode (subagent/primary/all), system prompt (empty on a built-in keeps the built-in prompt), hidden checkbox, tool-group checkboxes (all checked = no restriction, nothing written) → `PUT /config/agent/{name} {file, entry}` (entry edited in place; unknown fields preserved; a built-in without an entry writes a new override to the chosen file). Remove: config agents `DELETE /config/agent/{id}?file=…`; overridden built-ins the same (restores the built-in); pure built-ins are hidden/unhidden via `PUT /config/agent/{name} {file, entry: {hidden: true|false}}`. After any write, re-fetch `GET /agent`.
+- **MCP:** servers from `GET /config/entries` (`mcp` section) merged with live state from `GET /mcp` — status dot (connected/connecting/failed/disabled), type badge, tool count and the qualified `<server>_<tool>` list, config-file path. Failed servers offer **Reconnect** (`POST /mcp/{name}/reconnect`). Add/Edit form: name, type (remote = streamable HTTP with URL + headers; local = stdio command + environment), enabled checkbox, target config file → `PUT /config/mcp/{name} {file, entry}` (whole-entry replace; unknown fields preserved). Remove: `DELETE /config/mcp/{name}?file=…` with confirm. The dialog refreshes on `mcp.updated`.
 - After any config write, re-fetch `GET /provider` (and auto-pick a default model if none is selected).
 
 ### 15.11 Extras

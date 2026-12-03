@@ -83,6 +83,9 @@ type Tool interface {
 
 type Registry struct {
 	tools map[string]Tool
+	// dynamic resolves tools that come and go at runtime (MCP servers
+	// connecting in the background); nil when the instance has none.
+	dynamic func(name string) (Tool, bool)
 }
 
 func NewRegistry(tools ...Tool) *Registry {
@@ -93,15 +96,27 @@ func NewRegistry(tools ...Tool) *Registry {
 	return r
 }
 
+// SetDynamic installs a fallback resolver consulted by Get/Defs for names
+// not in the static map.
+func (r *Registry) SetDynamic(fn func(name string) (Tool, bool)) {
+	r.dynamic = fn
+}
+
 func (r *Registry) Get(name string) (Tool, bool) {
 	t, ok := r.tools[name]
-	return t, ok
+	if ok {
+		return t, true
+	}
+	if r.dynamic != nil {
+		return r.dynamic(name)
+	}
+	return nil, false
 }
 
 func (r *Registry) Defs(names []string) []provider.ToolDef {
 	var out []provider.ToolDef
 	for _, n := range names {
-		t, ok := r.tools[n]
+		t, ok := r.Get(n)
 		if !ok {
 			continue
 		}

@@ -140,6 +140,8 @@ func (s *Server) Handler() http.Handler {
 	handle("DELETE /config/provider/{providerID}/model/{modelID}", s.deleteConfigProviderModel)
 	handle("PUT /config/agent/{agentID}", s.putConfigAgent)
 	handle("DELETE /config/agent/{agentID}", s.deleteConfigAgent)
+	handle("PUT /config/mcp/{name}", s.putConfigMCP)
+	handle("DELETE /config/mcp/{name}", s.deleteConfigMCP)
 	handle("POST /config/agent-order", s.postConfigAgentOrder)
 	handle("POST /provider/{providerID}/oauth/authorize", func(w http.ResponseWriter, r *http.Request) *apiError {
 		writeJSON(w, 200, nil)
@@ -170,6 +172,7 @@ func (s *Server) Handler() http.Handler {
 	handle("GET /agent", s.listAgents)
 	handle("GET /command", s.listCommands)
 	handle("GET /mcp", s.listMCP)
+	handle("POST /mcp/{name}/reconnect", s.postMCPReconnect)
 	handle("GET /skill", func(w http.ResponseWriter, r *http.Request) *apiError {
 		writeJSON(w, 200, []any{})
 		return nil

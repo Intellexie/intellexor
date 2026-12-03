@@ -74,12 +74,13 @@ func (s *Server) configEntries(w http.ResponseWriter, r *http.Request) *apiError
 	}
 	providers := map[string]*entry{}
 	agents := map[string]*entry{}
+	mcpServers := map[string]*entry{}
 	for _, t := range configTargets(in.Directory, in.Worktree) {
 		if !t.Exists {
 			continue
 		}
 		doc := readConfigDoc(t.Path)
-		for section, into := range map[string]map[string]*entry{"provider": providers, "agent": agents} {
+		for section, into := range map[string]map[string]*entry{"provider": providers, "agent": agents, "mcp": mcpServers} {
 			m, ok := doc[section].(map[string]any)
 			if !ok {
 				continue
@@ -110,6 +111,7 @@ func (s *Server) configEntries(w http.ResponseWriter, r *http.Request) *apiError
 	writeJSON(w, 200, map[string]any{
 		"providers":     providers,
 		"agents":        agents,
+		"mcp":           mcpServers,
 		"builtin":       builtin,
 		"default_model": mergedConfig(in.Directory).Model,
 	})
@@ -337,6 +339,56 @@ func (s *Server) putConfigAgent(w http.ResponseWriter, r *http.Request) *apiErro
 
 func (s *Server) deleteConfigAgent(w http.ResponseWriter, r *http.Request) *apiError {
 	return s.deleteConfigEntry(w, r, "agent", "agentID")
+}
+
+// validateMCPEntry enforces the opencode MCP server shape: type "local"
+// (command) or "remote" (url). Unknown types are rejected; everything else
+// (headers, environment, enabled/disabled, opencode-only fields) passes
+// through untouched.
+func validateMCPEntry(entry map[string]any) *apiError {
+	typ, _ := entry["type"].(string)
+	switch typ {
+	case "local":
+		if cmd, ok := entry["command"].([]any); !ok || len(cmd) == 0 {
+			return badRequest(`local MCP servers need a "command" array`)
+		}
+	case "remote":
+		if url, _ := entry["url"].(string); url == "" {
+			return badRequest(`remote MCP servers need a "url"`)
+		}
+	default:
+		return badRequest(fmt.Sprintf("unsupported MCP server type %q: must be \"local\" or \"remote\"", typ))
+	}
+	return nil
+}
+
+// putConfigMCP writes one "mcp" server entry into a config file and
+// reconnects it for the instance.
+func (s *Server) putConfigMCP(w http.ResponseWriter, r *http.Request) *apiError {
+	in := s.Instance(directoryOf(r))
+	if e := s.putConfigEntry(w, r, "mcp", "name", validateMCPEntry); e != nil {
+		return e
+	}
+	if in.MCP != nil {
+		in.MCP.Reload(func() {
+			in.Hub.Publish("mcp.updated", map[string]any{"directory": in.Directory})
+		})
+	}
+	return nil
+}
+
+// deleteConfigMCP removes one "mcp" server entry and drops its connection.
+func (s *Server) deleteConfigMCP(w http.ResponseWriter, r *http.Request) *apiError {
+	in := s.Instance(directoryOf(r))
+	if e := s.deleteConfigEntry(w, r, "mcp", "name"); e != nil {
+		return e
+	}
+	if in.MCP != nil {
+		in.MCP.Reload(func() {
+			in.Hub.Publish("mcp.updated", map[string]any{"directory": in.Directory})
+		})
+	}
+	return nil
 }
 
 // postConfigAgentOrder persists a new agent ordering: body is
