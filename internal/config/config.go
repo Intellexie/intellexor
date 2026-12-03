@@ -71,6 +71,63 @@ type Info struct {
 	Extra             map[string]any         `json:"-"`
 }
 
+// MCPServerCfg is one entry of the "mcp" config section, compatible with
+// opencode config files: either a "local" server (spawned over stdio) or a
+// "remote" one (streamable HTTP). Both the legacy opencode "enabled" flag and
+// the newer "disabled" flag are accepted; a server is on unless explicitly
+// turned off.
+type MCPServerCfg struct {
+	Type string `json:"type"`
+	// local
+	Command     []string          `json:"command,omitempty"`
+	Environment map[string]string `json:"environment,omitempty"`
+	Cwd         string            `json:"cwd,omitempty"`
+	// remote
+	URL     string            `json:"url,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+	// common
+	Enabled  *bool `json:"enabled,omitempty"`
+	Disabled *bool `json:"disabled,omitempty"`
+}
+
+// On reports whether the server should be connected. Both spellings are
+// honored: legacy opencode "enabled": false and the newer "disabled": true.
+func (m MCPServerCfg) On() bool {
+	if m.Disabled != nil && *m.Disabled {
+		return false
+	}
+	if m.Enabled != nil && !*m.Enabled {
+		return false
+	}
+	return true
+}
+
+// MCPServers decodes the raw "mcp" section into typed server configs.
+// Entries that do not decode (e.g. opencode-only shapes) are skipped so one
+// bad entry cannot take down the rest.
+func (i *Info) MCPServers() map[string]MCPServerCfg {
+	out := map[string]MCPServerCfg{}
+	for name, raw := range i.MCP {
+		b, err := json.Marshal(raw)
+		if err != nil {
+			continue
+		}
+		var cfg MCPServerCfg
+		if err := json.Unmarshal(b, &cfg); err != nil {
+			continue
+		}
+		if cfg.Type == "" {
+			if cfg.URL != "" {
+				cfg.Type = "remote"
+			} else if len(cfg.Command) > 0 {
+				cfg.Type = "local"
+			}
+		}
+		out[name] = cfg
+	}
+	return out
+}
+
 type CompactionCfg struct {
 	Auto     *bool    `json:"auto,omitempty"`
 	Reserved *float64 `json:"reserved,omitempty"`
@@ -286,15 +343,81 @@ func LoadFile(path string) (*Info, error) {
 	if err != nil {
 		return nil, err
 	}
+	src := StripJSONC(string(b))
 	var info Info
-	if err := json.Unmarshal([]byte(StripJSONC(string(b))), &info); err != nil {
-		return nil, err
+	if err := json.Unmarshal([]byte(src), &info); err != nil {
+		// opencode accepts shapes the typed struct does not (string command
+		// shorthand, string instructions, string permission, …). Dropping the
+		// whole file over one such value would hide every provider, model and
+		// agent it defines — decode leniently instead, skipping only the
+		// unsupported keys.
+		info, err = lenientDecode(path, src, err)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var extra map[string]any
 	_ = json.Unmarshal([]byte(StripJSONC(string(b))), &extra)
 	info.Extra = extra
 	info.PermissionRules = ParsePermissionOrdered(string(b))
 	return &info, nil
+}
+
+// normalizeLenient coerces opencode's lenient config shapes into the typed
+// ones in-place so they keep working instead of being skipped:
+//   - "commands": {"name": "template string"} → {"name": {"template": …}}
+//   - "instructions": "file" → ["file"]
+func normalizeLenient(raw map[string]any) {
+	if cmds, ok := raw["commands"].(map[string]any); ok {
+		for k, v := range cmds {
+			if s, ok := v.(string); ok {
+				cmds[k] = map[string]any{"template": s}
+			}
+		}
+	}
+	if s, ok := raw["instructions"].(string); ok {
+		raw["instructions"] = []string{s}
+	}
+}
+
+// lenientDecode decodes a config file the typed struct rejected. Known
+// lenient shapes are coerced first; if the file still does not decode, it is
+// decoded key by key and only the unsupported keys are dropped (with a
+// deduplicated warning). origErr is returned when the source is not even
+// valid JSON, so genuine syntax errors keep their message.
+func lenientDecode(path, src string, origErr error) (Info, error) {
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(src), &raw); err != nil {
+		return Info{}, origErr
+	}
+	normalizeLenient(raw)
+	b, mErr := json.Marshal(raw)
+	if mErr == nil {
+		var info Info
+		if json.Unmarshal(b, &info) == nil {
+			return info, nil
+		}
+	}
+	// Still failing: decode one key at a time so a single poison value
+	// cannot take the rest of the file down with it.
+	out := Info{Provider: map[string]ProviderCfg{}, Agent: map[string]AgentCfg{}, Commands: map[string]CommandCfg{}}
+	var perKey map[string]json.RawMessage
+	if mErr != nil || json.Unmarshal(b, &perKey) != nil {
+		return Info{}, origErr
+	}
+	for k, v := range perKey {
+		one, err := json.Marshal(map[string]json.RawMessage{k: v})
+		if err != nil {
+			continue
+		}
+		var partial Info
+		if json.Unmarshal(one, &partial) != nil {
+			warnLoadFailure(path, fmt.Errorf("unsupported value for %q (key skipped)", k))
+			continue
+		}
+		merge(&out, &partial)
+	}
+	return out, nil
 }
 
 // ParsePermissionOrdered converts the "permission" config section into rules
