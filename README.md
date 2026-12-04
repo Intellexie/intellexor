@@ -8,32 +8,54 @@ web UI are all compiled in.
 
 Highlights:
 
+- **Kanban board** — delegate instead of chatting: break work into cards,
+  each started in its own fresh agent session. Cards can be **linked into
+  chains** (one starts automatically when the previous one finishes),
+  **scheduled** for a timed start ("run the migration at 2 AM"), optionally
+  **isolated in their own git worktree** so parallel cards never collide,
+  and managed end-to-end by the built-in **orchestrator agent**, which
+  creates cards, chains them, starts them and is pinged when each finishes.
+
+  ![Kanban board in the web UI](screenshots/kanban.png)
+- **Cron jobs** — run a prompt on a schedule (cron expression, `@macros` or
+  `@every <duration>`), each run in a fresh session. Intellexor itself uses
+  this to fetch open GitHub issues every morning and prepare kanban cards
+  for the developer to review and start.
+
+  ![Cron jobs tab in the web UI](screenshots/crons.png)
+- **Scheduled wake-ups** — no more `sleep`. Launch a long-running task (a
+  deployment, an LLM training run, a large download), schedule a wake-up,
+  and end the turn: the agent is free to do other things, then gets
+  automatically brought back to check on progress and continue. Or simply
+  send a delayed prompt to an agent for whatever reason.
+
+  ![Scheduled wake-ups in the web UI](screenshots/scheduled_1.png)
+- **Web UI** — yes, we all love the CLI, but nothing beats the flexibility
+  of running an agent in the browser: streaming markdown timeline, diff
+  viewer, todo/question docks, `!` shell mode, a client-side
+  speech-to-text mic button, and the kanban board — all served from the
+  same single binary, reachable from any device on the network.
+- **Attachments!** — agents can send *you* an attachment: a screenshot of
+  what it sees, a diagram it built, or a database backup it prepared for
+  you to download. Cards can carry attachments too, passed straight into
+  the session prompt when started.
+
+  ![An agent sending an attachment in the web UI](screenshots/attachment.png)
+- **Speech to text** — a mic button in the composer: click, talk, click
+  again, and your prompt is transcribed and appended to the input. It runs
+  **fully client-side** (NVIDIA Parakeet via WebGPU, with CPU fallback) —
+  audio never leaves the browser. True hands-free operation.
+- **ACP (Agent Client Protocol)** — the agent is not locked to the browser:
+  ACP JSON-RPC is multiplexed on the same port as the HTTP API and web UI,
+  so any ACP-compatible client can drive the server remotely. On Android,
+  [vACP](https://play.google.com/store/apps/details?id=com.intellexie.vacp&hl=en-US)
+  is the most compatible client — pair it with the mic button for a true
+  hands-free experience, from anywhere on the network.
 - **Agent loop** with streaming, retries, cost/token accounting, session
   titles, subagents (`task`) and per-session diff tracking.
 - **Built-in tools**: `bash`, `read`, `edit`, `write`, `apply_patch`, `grep`,
   `glob`, `task`, `todowrite`, `webfetch`, `question`, `board` (+ `invalid` for
   malformed calls) — with output truncation limits and argument validation.
-- **Web UI**: single-page app (dark/light/system themes) with a session
-  sidebar, streaming markdown timeline, collapsible tool rows with diff
-  viewer, reasoning blocks, todo/permission/question docks, agent + model
-  pickers, attachments, `!` shell mode, context-usage indicator, a
-  client-side speech-to-text mic button and a kanban board tab — starting a
-  card links it to a new session and the agent moves it to done (via the
-  `board` tool) when the task is finished. The agent can also `watch` cards
-  (it is messaged on behalf of the user when a watched card is marked done)
-  and `start` cards itself, exactly like the board's Start button — the
-  orchestrator automatically watches every ticket it starts and is pinged
-  with a "Ticket X is done." message when its session finishes. The
-  orchestrator chat beside the board is horizontally resizable (drag its
-  right edge; double-click resets).
-- **Cron jobs**: a dedicated tab where each job pairs a prompt with a
-  schedule (cron expression, `@macros` or `@every <duration>`, server
-  timezone); every run starts a fresh session prompted with the job's
-  prompt. Jobs are managed by the backend (they survive browser refreshes
-  and server restarts), can be titled/edited, paused (holding only the next
-  run — a session already started keeps going) and resumed (re-armed without
-  firing), deleted, and viewed (jumps to the latest active — or last
-  finished — run's session; running jobs show an hourglass).
 - **All permissions granted by default** — Intellexor never blocks on tool
   approval. `permission.*` config keys and the `/permission` endpoints exist
   for compatibility but have no effect.
