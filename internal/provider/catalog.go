@@ -18,12 +18,17 @@ type Limit struct {
 }
 
 type Model struct {
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	ReleaseDate string            `json:"release_date,omitempty"`
-	ToolCall    bool              `json:"tool_call"`
-	Attachment  bool              `json:"attachment"`
-	Reasoning   bool              `json:"reasoning"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	ReleaseDate string `json:"release_date,omitempty"`
+	ToolCall    bool   `json:"tool_call"`
+	Attachment  bool   `json:"attachment"`
+	Reasoning   bool   `json:"reasoning"`
+	// Efforts lists the reasoning_effort levels the model's chat template is
+	// known to accept (declared via config `reasoning.effort`, or discovered
+	// from the serving engine). Empty means unknown — the requested effort
+	// passes through unclamped.
+	Efforts     []string          `json:"efforts,omitempty"`
 	Temperature bool              `json:"temperature"`
 	Cost        Cost              `json:"cost"`
 	Limit       Limit             `json:"limit"`

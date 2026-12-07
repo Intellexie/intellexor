@@ -24,6 +24,57 @@ function wsGet(key) {
 }
 function wsSet(key, val) { try { localStorage.setItem(wsKey(key), val); } catch {} }
 
+// Per-tab agent/model/effort picks. The composer's agent, model and thinking
+// selections belong to the tab they were made in: they are stored per tab id
+// (pending ids migrate to session ids in promotePendingTab) under the
+// workspace scope, so switching tabs swaps the picks with it. A tab with no
+// stored picks falls back to the workspace-level defaults (the legacy
+// wsGet("model"/"agent"/"effort") keys) — which is also what new tabs start
+// from — so a change made in one tab never carries into another.
+function loadPicksMap() {
+  try { return JSON.parse(wsGet("picks") || "{}") || {}; } catch { return {}; }
+}
+function savePicksMap(map) { wsSet("picks", JSON.stringify(map)); }
+function tabPicks(id) {
+  if (!id) return null;
+  const map = loadPicksMap();
+  return Object.prototype.hasOwnProperty.call(map, id) ? map[id] || {} : null;
+}
+// Persist the current S.model/S.agent/S.effort under the current tab. With no
+// tab open (landing view) they update the workspace-level defaults instead.
+function saveCurrentPicks() {
+  if (!S.current) {
+    wsSet("model", JSON.stringify(S.model));
+    wsSet("agent", S.agent);
+    wsSet("effort", S.effort);
+    return;
+  }
+  const map = loadPicksMap();
+  map[S.current] = { model: S.model, effort: S.effort, agent: S.agent };
+  savePicksMap(map);
+}
+// First connected provider's default model (or its default model id, else its
+// first model) — the fallback used when nothing is selected.
+function autoModel() {
+  const first = S.providers.all[0];
+  if (!first) return null;
+  const defId = S.providers.default[first.id];
+  const mid = defId && first.models[defId] ? defId : Object.keys(first.models)[0];
+  return mid ? { providerID: first.id, modelID: mid } : null;
+}
+// Load the current tab's picks into S (called on every tab switch in route).
+// Stored values win; missing ones fall back to the workspace defaults, and an
+// empty model additionally falls back to autoModel(). A persisted agent that
+// no longer exists resets to build instead of being kept.
+function applyTabPicks() {
+  const p = tabPicks(S.current) || {};
+  S.model = "model" in p ? p.model || null : JSON.parse(wsGet("model") || "null");
+  S.agent = "agent" in p ? p.agent || "build" : wsGet("agent") || "build";
+  S.effort = "effort" in p ? p.effort || "" : wsGet("effort") || "";
+  if (!S.model) S.model = autoModel();
+  if (S.agent && S.agents.length && !agentNames().includes(S.agent)) S.agent = "build";
+}
+
 // Desktop mode (Wails webview): HTTP through the webview scheme handler is
 // not viable, so API calls go through the bound Go bridge
 // (window.go.main.Api — the same http.Handler the HTTP server uses,
@@ -981,7 +1032,12 @@ function patchPartIn(container, part, info) {
     // when the fresh row is identical, so selection inside an open body
     // isn't needlessly destroyed
     if (fresh.outerHTML === node.outerHTML) return true;
+    // the swap still replaces the row when the content really changed (e.g.
+    // the 300ms bash output preview) — carry a selection inside the body over
+    // to the fresh row instead of letting the replaceWith collapse it
+    const savedSel = captureSelection(node);
     node.replaceWith(fresh);
+    restoreSelection(fresh, savedSel);
     return true;
   }
   return false;
@@ -990,17 +1046,34 @@ function patchPartIn(container, part, info) {
 // Append a brand-new part to the tail message's block instead of rebuilding
 // the whole timeline. Only safe when the part belongs to the last message in
 // the store, that message is an assistant message, and its block is already
-// in the DOM. Returns false when the caller must fall back to a full
-// renderTimeline(); returns true (with nothing drawn) for parts that render
-// nothing (todowrite, empty text) — they are stored and need no node.
+// in the DOM — or can be created in place (a run opens a fresh assistant
+// message per step, so its step-start part always arrives blockless; building
+// the block here avoids the full renderTimeline() fallback, whose wipe
+// destroys any text selection the user is holding). Returns false when the
+// caller must fall back to a full renderTimeline(); returns true (with
+// nothing drawn) for parts that render nothing (todowrite, empty text) —
+// they are stored and need no node.
 function appendPartIn(container, part, store) {
   if (!container || !store) return false;
   const lastMid = store.order[store.order.length - 1];
   if (!lastMid || part.messageID !== lastMid) return false;
   const info = store.info[lastMid];
   if (!info || info.role !== "assistant") return false;
-  const block = container.querySelector(`[data-msg="${cssId(lastMid)}"]`);
-  if (!block) return false;
+  let block = container.querySelector(`[data-msg="${cssId(lastMid)}"]`);
+  if (!block) {
+    // Create the missing tail block, but only when the container is already
+    // showing this store's timeline (its last message block must belong to
+    // this store — guards against a session switch where the container still
+    // shows the previous session). An empty container needs a full render.
+    const blocks = container.querySelectorAll(":scope > [data-msg]");
+    if (!blocks.length) return false;
+    if (!store.order.includes(blocks[blocks.length - 1].dataset.msg)) return false;
+    const parts = Object.values(store.parts[lastMid] || {}).sort((a, b) => (a.id < b.id ? -1 : 1));
+    block = renderAssistantMessage(info, parts, part.sessionID);
+    const tb = container.querySelector(":scope > .thinking-block");
+    if (tb) container.insertBefore(block, tb);
+    else container.appendChild(block);
+  }
   const fresh = renderPart(part, info);
   if (!fresh) return true;
   block.appendChild(fresh);
@@ -1215,6 +1288,13 @@ function promotePendingTab(oldId, newId) {
   if (composerFiles.has(oldId)) {
     composerFiles.set(newId, composerFiles.get(oldId));
     composerFiles.delete(oldId);
+  }
+  // the tab's agent/model/effort picks move across with its key
+  const picks = loadPicksMap();
+  if (Object.prototype.hasOwnProperty.call(picks, oldId)) {
+    picks[newId] = picks[oldId];
+    delete picks[oldId];
+    savePicksMap(picks);
   }
 }
 
@@ -1604,8 +1684,9 @@ async function switchWorkspace(dir) {
   S.streaming.clear();
   S.current = null;
   S.view = "sessions";
-  // model/agent picks are persisted per workspace — re-read from the new
-  // scope (refreshProviders fills the model if this workspace has none)
+  // model/agent picks are persisted per workspace — pre-seed from the new
+  // scope so loadAgents can validate before route() applies the current
+  // tab's own picks (refreshProviders fills the model if there is none)
   S.model = JSON.parse(wsGet("model") || "null");
   S.agent = wsGet("agent") || "build";
   boardCards = [];
@@ -3183,8 +3264,13 @@ function lastAssistantTokens(sid) {
   return null;
 }
 
+// Context limit for the circle: the model the NEXT request will use — the
+// composer's current selection when one is picked, else the session's
+// persisted model (which the server only updates on the next send). Using
+// sess.model alone kept the limit of the model the session was created with
+// after the user switched models in the composer.
 function ctxLimit(sess) {
-  const m = modelForSession(sess);
+  const m = composerModel() || modelForSession(sess);
   if (!m) return 0;
   return (m.limit && m.limit.context) || 0;
 }
@@ -3259,6 +3345,79 @@ function buildComposerRegionRoot() {
   return region;
 }
 
+/* ---------- selection survival across rebuilds ---------- */
+
+// A full timeline rebuild wipes and recreates every block, which destroys any
+// active text selection: the selection's boundary nodes are removed from the
+// DOM and the browser collapses the selection. These helpers record the
+// selection as child-index paths into the container and re-anchor it into the
+// freshly built DOM. The paths are stable because a rebuild is synchronous
+// and deterministic from the same store state.
+
+// Locate a range boundary as a path of child indices from `root` down to the
+// boundary node, plus the offset within it. Returns null when the boundary is
+// outside root (or detached).
+function selLocate(root, node, offset) {
+  const path = [];
+  let n = node;
+  while (n && n !== root) {
+    const parent = n.parentNode;
+    if (!parent) return null;
+    path.unshift(Array.prototype.indexOf.call(parent.childNodes, n));
+    n = parent;
+  }
+  if (n !== root) return null;
+  return { path, offset };
+}
+
+// Snapshot the current selection when it lives inside container; null when
+// there is no selection (or it points elsewhere, e.g. into the composer).
+function captureSelection(container) {
+  const sel = window.getSelection();
+  if (!sel.rangeCount || sel.isCollapsed) return null;
+  const ranges = [];
+  for (let i = 0; i < sel.rangeCount; i++) {
+    const r = sel.getRangeAt(i);
+    if (!container.contains(r.startContainer) || !container.contains(r.endContainer)) return null;
+    const s = selLocate(container, r.startContainer, r.startOffset);
+    const e = selLocate(container, r.endContainer, r.endOffset);
+    if (!s || !e) return null;
+    ranges.push({ s, e });
+  }
+  return ranges;
+}
+
+function selResolve(root, loc) {
+  let n = root;
+  for (let i = 0; i < loc.path.length; i++) {
+    n = n.childNodes[loc.path[i]];
+    if (!n) return null;
+  }
+  return n;
+}
+
+// Re-anchor a captured selection into the rebuilt DOM. Silently skips when
+// the structure changed and a boundary can no longer be found — a lost
+// restore degrades to today's behavior (selection collapsed), never worse.
+function restoreSelection(container, saved) {
+  if (!saved) return;
+  const sel = window.getSelection();
+  const maxOff = (n) => (n.nodeType === 3 ? n.length : n.childNodes.length);
+  const ranges = [];
+  for (const r of saved) {
+    const sn = selResolve(container, r.s), en = selResolve(container, r.e);
+    if (!sn || !en) return;
+    const range = document.createRange();
+    try {
+      range.setStart(sn, Math.min(r.s.offset, maxOff(sn)));
+      range.setEnd(en, Math.min(r.e.offset, maxOff(en)));
+    } catch (_) { return; }
+    ranges.push(range);
+  }
+  sel.removeAllRanges();
+  for (const r of ranges) sel.addRange(r);
+}
+
 async function renderTimeline() {
   const inner = $("#timeline-inner");
   if (!inner || !S.current) return;
@@ -3269,6 +3428,8 @@ async function renderTimeline() {
   // the browser clamps scrollTop to 0, and the user is dumped at the top.
   // Remember the offset and put it back after the rebuild.
   const prevTop = tl ? tl.scrollTop : 0;
+  // Same for the selection: wiping destroys it, so re-anchor it afterwards.
+  const savedSel = captureSelection(inner);
   inner.innerHTML = "";
 
   const sess = S.sessions.find((s) => s.id === S.current);
@@ -3335,6 +3496,7 @@ async function renderTimeline() {
   if (turnFiles.length) {
     inner.appendChild(renderTurnFiles(turnFiles));
   }
+  restoreSelection(inner, savedSel);
   if (wasStick) tl.scrollTop = tl.scrollHeight;
   else {
     // restore the pre-rebuild offset (clamped if content shrank), then
@@ -4451,6 +4613,8 @@ function renderBoardChat(forceBottom) {
   // preserve the offset across the rebuild — wiping the DOM clamps scrollTop
   // to 0 and would dump a reader scrolled into an expanded tool call at the top
   const prevTop = tl ? tl.scrollTop : 0;
+  // and the selection — same wipe, same casualty
+  const savedSel = captureSelection(inner);
   inner.innerHTML = "";
   const sid = boardChatSessionId();
   if (sid) {
@@ -4481,6 +4645,7 @@ function renderBoardChat(forceBottom) {
       "Chat with the orchestrator — it coordinates the work on this board: breaking tasks into cards, starting sessions on them, linking follow-ups and scheduling cron jobs."));
   }
   updateBoardChatChrome();
+  restoreSelection(inner, savedSel);
   if (tl) {
     if (stick) tl.scrollTop = tl.scrollHeight;
     else tl.scrollTop = prevTop;
@@ -6868,7 +7033,7 @@ async function loadAgents() {
 
 function setAgent(a) {
   S.agent = a;
-  wsSet("agent", a);
+  saveCurrentPicks();
   renderComposerRegion();
 }
 
@@ -6925,6 +7090,15 @@ function modelForSession(sess) {
   return p && p.models[mid];
 }
 
+// The context circle's limit follows the composer's model selection —
+// re-patch the header after a pick so it reflects the new model immediately
+// (updateHeaderSession replaces the circle; falls back to a full rebuild
+// when the header isn't built yet).
+function refreshCtxCircle() {
+  const sess = sessionInfo(S.current);
+  if (sess) updateHeaderSession(sess);
+}
+
 function buildModelButton() {
   const btn = el("button", "c-select");
   const cur = S.model && S.model.modelID;
@@ -6933,8 +7107,9 @@ function buildModelButton() {
     e.stopPropagation();
     openModelPicker(btn, S.model, (sel) => {
       S.model = sel;
-      wsSet("model", JSON.stringify(S.model));
+      saveCurrentPicks();
       renderComposerRegion();
+      refreshCtxCircle();
     });
   };
   return btn;
@@ -7026,7 +7201,7 @@ function buildEffortButton() {
       item.innerHTML = `<span>${label}</span>`;
       item.onclick = () => {
         S.effort = val;
-        wsSet("effort", val);
+        saveCurrentPicks();
         closePopovers();
         renderComposerRegion();
       };
@@ -7054,7 +7229,7 @@ function buildMobileMoreButton(cm) {
         item.innerHTML = `<span>${label}</span>`;
         item.onclick = () => {
           S.effort = val;
-          wsSet("effort", val);
+          saveCurrentPicks();
           closePopovers();
           renderComposerRegion();
         };
@@ -7402,8 +7577,9 @@ async function runUICommand(name) {
     const anchor = $("#composer-region .c-select") || $("#composer-region");
     if (anchor) openModelPicker(anchor, S.model, (sel) => {
       S.model = sel;
-      wsSet("model", JSON.stringify(S.model));
+      saveCurrentPicks();
       renderComposerRegion();
+      refreshCtxCircle();
     });
     return;
   }
@@ -8574,17 +8750,13 @@ function openAgentForm(onSaved, existing) {
 async function refreshProviders() {
   try {
     S.providers = await get("/provider");
-    if (!S.model) {
-      const first = S.providers.all[0];
-      if (first) {
-        const defId = S.providers.default[first.id];
-        const mid = defId && first.models[defId] ? defId : Object.keys(first.models)[0];
-        if (mid) {
-          S.model = { providerID: first.id, modelID: mid };
-        }
-      }
-    }
+    if (!S.model) S.model = autoModel();
   } catch {}
+  // The catalog can land after the first composer render (boot fetches in
+  // parallel): rebuild the composer row so the model button and the effort
+  // selector (which needs the resolved model) reflect the catalog. No-op
+  // when the composer isn't on screen yet — route() renders it afterwards.
+  renderComposerRegion();
 }
 
 /* ---------- routing / boot ---------- */
@@ -8605,6 +8777,9 @@ async function route() {
   } else {
     S.view = "sessions";
     S.current = id || null;
+    // agent/model/effort picks follow the tab: load this tab's own selection
+    // (or the workspace defaults when it has none) before anything renders
+    applyTabPicks();
   }
   // a subagent session opened from a task part is not in the session list —
   // fetch its info so the read-only view can resolve parentID/title
@@ -8675,17 +8850,26 @@ async function boot() {
   const pathInfo = await get("/path").catch(() => ({}));
   S.dir = pathInfo.directory || "";
 
-  try {
-    S.vcs = await get("/vcs");
-  } catch {}
+  // Everything below is independent — fetch it all in parallel instead of a
+  // serial waterfall. Each fetch keeps its own error handling so one failure
+  // never blocks the rest.
+  const vcsP = get("/vcs").then((v) => { S.vcs = v; }).catch(() => {});
+  const sessionsP = get("/session")
+    .then((list) => {
+      S.sessions = list || [];
+      S.sessions = S.sessions.filter((s) => !s.parentID);
+      sortSessions();
+    })
+    .catch((e) => { toast(e.message, true); });
+  const alarmsP = loadAlarms().catch(() => {});
+  const statusesP = get("/session/status").then((v) => { S.statuses = v || {}; }).catch(() => {});
+  const permissionsP = get("/permission").then((v) => { S.permissions = v || []; }).catch(() => {});
+  const questionsP = get("/question").then((v) => { S.questions = v || []; }).catch(() => {});
+  const providersP = refreshProviders();
+  const agentsP = loadAgents();
+  const commandsP = loadCommands();
 
-  try {
-    S.sessions = await get("/session") || [];
-    S.sessions = S.sessions.filter((s) => !s.parentID);
-    sortSessions();
-  } catch (e) {
-    toast(e.message, true);
-  }
+  await sessionsP;
   loadTabs();
 
   // no deep link: restore this workspace's last open chat (same rule as
@@ -8695,23 +8879,9 @@ async function boot() {
     history.replaceState(null, "", location.pathname + location.search + "#/" + restore.id);
   }
 
-  try {
-    await loadAlarms();
-  } catch {}
-
-  try {
-    S.statuses = await get("/session/status") || {};
-  } catch {}
-  try {
-    S.permissions = await get("/permission") || [];
-  } catch {}
-  try {
-    S.questions = await get("/question") || [];
-  } catch {}
-
-  await refreshProviders();
-  await loadAgents();
-  loadCommands();
+  // route() -> applyTabPicks() reads S.providers/S.agents, so the picks must
+  // be resolved before the first render.
+  await Promise.all([vcsP, alarmsP, statusesP, permissionsP, questionsP, providersP, agentsP, commandsP]);
 
   if (window.IntellexorMic) {
     IntellexorMic.init({

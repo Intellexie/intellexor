@@ -378,6 +378,17 @@ default — this covers vLLM, one-api, OpenRouter, Ollama, etc:
 
 - Per-model `options` are merged verbatim into the request body (e.g.
   `thinking_token_budget`).
+- `reasoning` enables thinking for a model. It accepts the legacy boolean or
+  opencode's object shape with the effort levels the model's chat template
+  accepts: `"reasoning": {"supported": true, "effort": ["low", "high", "xhigh"]}`.
+  Requests are clamped to those levels (nearest match, ties upward; an unset
+  variant picks the middle level), so engines whose templates reject e.g.
+  `medium` never see a 400. The levels are also discovered automatically: the
+  engine behind the endpoint is identified by probing `/v1/models`
+  (`owned_by` — llama.cpp, vLLM, LM Studio, Ollama, SGLang, TensorRT-LLM, TGI),
+  llama.cpp's `/props` supplies the exact levels its loaded template accepts,
+  and any engine that rejects an effort with a `supported levels: …` 400 gets
+  the request retried with a clamped level and the levels cached.
 - Auth keys are resolved per provider: config > `auth.json` (managed via
   `PUT /auth/:providerID`) > environment variables.
 - `permission` uses the rules format (`{"bash": {"git *": "allow", "*":

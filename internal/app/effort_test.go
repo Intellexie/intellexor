@@ -63,6 +63,12 @@ func contains(list []string, v string) bool {
 // setupEffortTest is setupAbortTest with a reasoning-capable model and a
 // handler that records the reasoning_effort of every request body.
 func setupEffortTest(t *testing.T) (*Instance, *session.Session, *effortRecorder) {
+	return setupEffortTestWithModel(t, `"reasoning": true`)
+}
+
+// setupEffortTestWithModel plugs an arbitrary "models" entry (raw JSON fragment)
+// into the fake provider config.
+func setupEffortTestWithModel(t *testing.T, modelCfg string) (*Instance, *session.Session, *effortRecorder) {
 	t.Helper()
 	os.Setenv("INTELLEXOR_DATA", t.TempDir())
 	store.ResetDataDirForTest()
@@ -84,9 +90,9 @@ func setupEffortTest(t *testing.T) (*Instance, *session.Session, *effortRecorder
 		"small_model": "test/m",
 		"provider": {"test": {"name": "test",
 			"options": {"baseURL": %q, "apiKey": "k"},
-			"models": {"m": {"name": "m", "tool_call": true, "reasoning": true,
+			"models": {"m": {"name": "m", "tool_call": true, %s,
 				"limit": {"context": 100000, "output": 4096}}}}}
-	}`, srv.URL+"/v1")
+	}`, srv.URL+"/v1", modelCfg)
 	if err := os.WriteFile(filepath.Join(work, "intellexor.json"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -158,5 +164,39 @@ func TestEffortFromSessionModel(t *testing.T) {
 	}
 	if seen := rec.seen(); !contains(seen, "minimal") {
 		t.Fatalf("session model variant not applied, got %v", seen)
+	}
+}
+
+// A model declaring its supported effort levels (opencode models.dev v2
+// reasoning shape) must have every request clamped onto them: the unset
+// variant lands on the middle level, and a level the template rejects (the
+// llama.cpp "supported levels: low, high, xhigh" 400) on the nearest one.
+func TestEffortClampedToDeclaredLevels(t *testing.T) {
+	i, s, rec := setupEffortTestWithModel(t, `"reasoning": {"supported": true, "effort": ["low", "high", "xhigh"]}`)
+
+	// unset variant: middle of the declared list
+	if _, err := i.Prompt(s, textInput("default")); err != nil {
+		t.Fatalf("prompt failed: %v", err)
+	}
+	if seen := rec.seen(); len(seen) != 1 || !contains(seen, "high") {
+		t.Fatalf("unset variant must clamp to the middle level (high), got %v", seen)
+	}
+	rec.reset()
+
+	// medium is not supported by the template: nearest is high
+	if _, err := i.Prompt(s, PromptInput{Agent: "build", Variant: "medium", Parts: textInput("x").Parts}); err != nil {
+		t.Fatalf("prompt failed: %v", err)
+	}
+	if seen := rec.seen(); len(seen) != 1 || !contains(seen, "high") {
+		t.Fatalf("medium must clamp to high, got %v", seen)
+	}
+	rec.reset()
+
+	// supported levels pass through
+	if _, err := i.Prompt(s, PromptInput{Agent: "build", Variant: "low", Parts: textInput("x").Parts}); err != nil {
+		t.Fatalf("prompt failed: %v", err)
+	}
+	if seen := rec.seen(); len(seen) != 1 || !contains(seen, "low") {
+		t.Fatalf("low must pass through, got %v", seen)
 	}
 }

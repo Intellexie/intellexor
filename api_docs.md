@@ -164,7 +164,8 @@ All types live in `internal/session/types.go` unless noted.
                             // generated with (minimal|low|medium|high aliases). Sent to the
                             // provider as reasoning_effort (OpenAI), budget_tokens
                             // (Anthropic, fraction of max_tokens) or thinkingBudget
-                            // (Gemini); only for reasoning-capable models
+                            // (Gemini); only for reasoning-capable models. Clamped to the
+                            // model's supported levels when known (see provider.Model.efforts)
   "finish": "..."           // optional: "stop", "tool-calls", "error", ...
 }
 ```
@@ -634,11 +635,26 @@ All alarm mutations broadcast **`alarm.updated`** `{ "directory": "..." }` on ev
 {
   "id": "...", "name": "...", "release_date"?: "...",
   "tool_call": true, "attachment": true, "reasoning": true, "temperature": true,
+  "efforts"?: ["low", "high", "xhigh"],
   "cost": { "input": 0, "output": 0, "cache_read"?: 0, "cache_write"?: 0 },
   "limit": { "context": 262144, "output": 65536 },
   "options"?: {}, "headers"?: {}, "interleaved"?: true
 }
 ```
+
+`efforts` lists the `reasoning_effort` levels the model's chat template is
+known to accept. It comes from config — `models.<id>.reasoning` accepts either
+the legacy boolean or opencode's models.dev v2 object shape
+(`{"supported": true, "effort": [...], "toggle": …, "budget": {…}}`) — or from
+engine discovery: OpenAI-compatible servers are probed for `/v1/models`
+(`owned_by` names the engine: llama.cpp, vLLM, LM Studio, Ollama, SGLang,
+TensorRT-LLM, TGI), llama.cpp's `/props`
+(`chat_template_caps.reasoning_effort_levels`) supplies the exact levels its
+loaded template accepts, and a 400 rejection listing `supported levels: …` is
+parsed, cached and retried with a clamped level. When levels are known, the
+requested effort is clamped onto them (nearest level, ties upward; an unset
+variant picks the middle level), so templates that reject e.g. `medium` never
+see a 400.
 
 ### 8.4 MCP servers
 

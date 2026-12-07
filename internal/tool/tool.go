@@ -17,7 +17,16 @@ import (
 const (
 	MaxLines = 2000
 	MaxBytes = 50 * 1024
+	// SearchOutputLimit caps how many characters a search-style tool may
+	// push into the model's context. A search broad enough to exceed it
+	// would blow the context window before the next request can complete,
+	// so the model gets an error telling it to scope the search tighter
+	// instead of receiving the payload.
+	SearchOutputLimit = 100 * 1024
 )
+
+// searchTools are the broad-search tools subject to SearchOutputLimit.
+var searchTools = map[string]bool{"grep": true, "glob": true}
 
 type AskInput struct {
 	Permission string
@@ -148,8 +157,38 @@ func (r *Registry) RunWithValidation(c *Ctx, name string, args json.RawMessage) 
 	if err != nil {
 		return res, err
 	}
+	if searchTools[name] && len(res.Output) > SearchOutputLimit {
+		return res, fmt.Errorf("%s", searchTooLarge(name, c, res))
+	}
 	res.Output = TruncateOutput(c, res.Output, res.Metadata)
 	return res, nil
+}
+
+// searchTooLarge builds the error returned when a search tool's output
+// exceeds SearchOutputLimit. The full output is saved to a file so the
+// model can re-query it with a narrower pattern instead of re-running the
+// same broad search.
+func searchTooLarge(name string, c *Ctx, res Result) string {
+	outFile := saveOutputFile(res.Output)
+	if res.Metadata != nil {
+		res.Metadata["outputPath"] = outFile
+		res.Metadata["outputTooLarge"] = true
+	}
+	return fmt.Sprintf(
+		"Tool output too large: the %s search returned %d characters (limit %d). "+
+			"A search this broad produces more output than fits in the context window. "+
+			"Scope it tighter and retry: use a more specific pattern, narrow the path, "+
+			"or match fewer files. The full output was saved to %s — Grep that file "+
+			"with a narrower pattern instead of reading it whole.",
+		name, len(res.Output), SearchOutputLimit, outFile)
+}
+
+func saveOutputFile(output string) string {
+	tmp := filepath.Join(store.DataDir(), "tool-output")
+	_ = os.MkdirAll(tmp, 0o755)
+	outFile := filepath.Join(tmp, "tool_"+util.ID("out"))
+	_ = os.WriteFile(outFile, []byte(output), 0o644)
+	return outFile
 }
 
 func mustJSON(v any) json.RawMessage {
@@ -215,14 +254,11 @@ func TruncateOutput(c *Ctx, output string, metadata map[string]any) string {
 	if c != nil && c.Subagent != nil {
 		hint = "Delegate processing of the saved file to a Task/explore subagent, or use Grep/Read on the saved file at "
 	}
-	tmp := filepath.Join(store.DataDir(), "tool-output")
-	_ = os.MkdirAll(tmp, 0o755)
-	outFile := filepath.Join(tmp, "tool_"+util.ID("out"))
-	_ = os.WriteFile(outFile, []byte(output), 0o644)
-	truncated := joined + fmt.Sprintf("\n\n...%d lines truncated...\n\nFull output saved to: %s\n%s%s", removed, outFile, hint, outFile)
+	tmp := saveOutputFile(output)
+	truncated := joined + fmt.Sprintf("\n\n...%d lines truncated...\n\nFull output saved to: %s\n%s%s", removed, tmp, hint, tmp)
 	if metadata != nil {
 		metadata["truncated"] = true
-		metadata["outputPath"] = outFile
+		metadata["outputPath"] = tmp
 	}
 	return truncated
 }

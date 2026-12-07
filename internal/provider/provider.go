@@ -259,8 +259,27 @@ func mergeModel(models map[string]Model, id string, mm map[string]any) {
 	if v, ok := mm["tool_call"].(bool); ok {
 		m.ToolCall = v
 	}
-	if v, ok := mm["reasoning"].(bool); ok {
-		m.Reasoning = v
+	// reasoning accepts both the legacy boolean and opencode's models.dev v2
+	// object shape: {"supported": true, "effort": ["low", "high", "xhigh"],
+	// "toggle": …, "budget": {…}}. The effort list is the set of levels the
+	// model's chat template accepts — requests are clamped to it so local
+	// engines (llama.cpp, vLLM, …) that reject unknown levels never see a 400.
+	switch rv := mm["reasoning"].(type) {
+	case bool:
+		m.Reasoning = rv
+	case map[string]any:
+		if sup, ok := rv["supported"].(bool); ok && !sup {
+			m.Reasoning = false
+			break
+		}
+		m.Reasoning = true
+		if arr, ok := rv["effort"].([]any); ok {
+			for _, e := range arr {
+				if s, ok := e.(string); ok && s != "" {
+					m.Efforts = append(m.Efforts, s)
+				}
+			}
+		}
 	}
 	if v, ok := mm["attachment"].(bool); ok {
 		m.Attachment = v

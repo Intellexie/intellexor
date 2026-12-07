@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -259,10 +261,109 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", `"`+wasmETag()+`"`)
 	}
 	w.Header().Set("Cache-Control", "no-cache")
+	if serveWebGzip(w, r, p) {
+		return
+	}
 	http.ServeContent(w, r, p, st.ModTime(), f.(interface {
 		Read([]byte) (int, error)
 		Seek(int64, int) (int64, error)
 	}))
+}
+
+// gzipMinSize is the smallest asset worth compressing; below it the gzip
+// header overhead and CPU cost outweigh the bandwidth saved.
+const gzipMinSize = 1024
+
+// gzipCache holds the compressed form of every embedded asset. The FS is
+// immutable for the process lifetime, so each asset is compressed at most
+// once. mu guards the maps; the compression itself runs outside the lock so
+// concurrent misses for different assets don't serialize.
+var (
+	gzipCache      = map[string][]byte{}
+	gzipCacheReady = map[string]bool{}
+	gzipCacheMu    sync.Mutex
+)
+
+// serveWebGzip writes a gzip-compressed response for compressible text
+// assets when the client accepts gzip. It reports whether it handled the
+// request; false means the caller should fall back to ServeContent.
+func serveWebGzip(w http.ResponseWriter, r *http.Request, p string) bool {
+	ext := filepath.Ext(p)
+	switch ext {
+	case ".html", ".js", ".mjs", ".css", ".json", ".svg", ".txt", ".map":
+	default:
+		return false // wasm, images, audio: already compressed or not worth it
+	}
+	if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		return false
+	}
+	// Range requests are served uncompressed by the fallback path.
+	if r.Header.Get("Range") != "" {
+		return false
+	}
+	// Vary on Accept-Encoding so shared caches don't mix encodings.
+	if v := w.Header().Get("Vary"); v != "" {
+		w.Header().Set("Vary", v+", Accept-Encoding")
+	} else {
+		w.Header().Set("Vary", "Accept-Encoding")
+	}
+	data, ok := gzipAsset(p)
+	if !ok {
+		return false
+	}
+	w.Header().Set("Content-Encoding", "gzip")
+	w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+	if r.Method == "HEAD" {
+		w.WriteHeader(200)
+		return true
+	}
+	w.WriteHeader(200)
+	w.Write(data)
+	return true
+}
+
+// gzipAsset returns the cached gzip bytes for an embedded asset, compressing
+// it on first use. Assets that fail to read or compress are cached as
+// "don't compress" so the cost is paid once.
+func gzipAsset(p string) ([]byte, bool) {
+	gzipCacheMu.Lock()
+	if data, ok := gzipCache[p]; ok {
+		gzipCacheMu.Unlock()
+		return data, true
+	}
+	if gzipCacheReady[p] {
+		gzipCacheMu.Unlock()
+		return nil, false
+	}
+	gzipCacheMu.Unlock()
+
+	f, err := web.FS().Open(strings.TrimPrefix(p, "/"))
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, false
+	}
+	if len(raw) < gzipMinSize {
+		return nil, false
+	}
+	var buf bytes.Buffer
+	zw, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if _, err := zw.Write(raw); err != nil {
+		return nil, false
+	}
+	if err := zw.Close(); err != nil {
+		return nil, false
+	}
+	data := buf.Bytes()
+
+	gzipCacheMu.Lock()
+	gzipCache[p] = data
+	gzipCacheReady[p] = true
+	gzipCacheMu.Unlock()
+	return data, true
 }
 
 var (

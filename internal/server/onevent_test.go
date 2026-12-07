@@ -33,15 +33,19 @@ func TestOnEventForwarding(t *testing.T) {
 	in := s.Instance("") // creates the default instance + its mirror
 	in.Hub.Publish("test.event", map[string]any{"k": "v"})
 
-	select {
-	case r := <-ch:
-		if r.ev.Type != "test.event" {
-			t.Fatalf("event type = %q, want test.event", r.ev.Type)
+	// Instance creation can publish background events (e.g. mcp.updated);
+	// drain until our own event arrives.
+	for {
+		select {
+		case r := <-ch:
+			if r.ev.Type == "test.event" {
+				if r.dir != s.DefaultDir {
+					t.Fatalf("directory = %q, want %q", r.dir, s.DefaultDir)
+				}
+				return
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for forwarded event")
 		}
-		if r.dir != s.DefaultDir {
-			t.Fatalf("directory = %q, want %q", r.dir, s.DefaultDir)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for forwarded event")
 	}
 }

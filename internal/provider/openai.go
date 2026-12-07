@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"strings"
 )
 
@@ -50,6 +51,18 @@ func openaiEffort(effort string) string {
 		return effort
 	}
 	return "medium"
+}
+
+// openaiEffortFor resolves the reasoning_effort to put on the wire. When the
+// backend's accepted levels are known (declared in config, or probed from the
+// engine — see backend.go), the requested level is clamped onto them so a
+// chat template that rejects e.g. "medium" gets the nearest level it does
+// accept instead of a 400.
+func (c *Client) openaiEffortFor(req Request) string {
+	if efforts := c.supportedEfforts(req); len(efforts) > 0 {
+		return clampEffort(req.Effort, efforts)
+	}
+	return openaiEffort(req.Effort)
 }
 
 func (c *Client) streamOpenAI(ctx context.Context, req Request) (<-chan StreamEvent, error) {
@@ -141,7 +154,7 @@ func (c *Client) streamOpenAI(ctx context.Context, req Request) (<-chan StreamEv
 		body["temperature"] = 0
 	}
 	if req.Reasoning {
-		body["reasoning_effort"] = openaiEffort(req.Effort)
+		body["reasoning_effort"] = c.openaiEffortFor(req)
 	}
 	for k, v := range req.Extra {
 		body[k] = v
@@ -195,7 +208,7 @@ func (c *Client) streamOpenAI(ctx context.Context, req Request) (<-chan StreamEv
 			tcOrder = nil
 		}
 
-		err := postSSE(ctx, url, c.openaiHeaders(), body, c.streamIdle(), func(event string, data []byte) (bool, error) {
+		handle := func(event string, data []byte) (bool, error) {
 			sawChunk = true
 			var chunk struct {
 				Choices []struct {
@@ -281,7 +294,23 @@ func (c *Client) streamOpenAI(ctx context.Context, req Request) (<-chan StreamEv
 				}
 			}
 			return true, nil
-		})
+		}
+		err := postSSE(ctx, url, c.openaiHeaders(), body, c.streamIdle(), handle)
+		// A chat template that rejects the requested reasoning_effort answers
+		// 400 with the levels it does accept ("… supported levels: low, high,
+		// xhigh"). Learn them (cached for later requests, see backend.go) and
+		// retry once with a clamped level — nothing was streamed yet, so
+		// replaying the request is safe. This is the catch-all that also
+		// covers engines the probe could not identify.
+		if he, ok := err.(*httpError); ok && he.status == http.StatusBadRequest && req.Reasoning {
+			if levels := parseSupportedLevels(he.body); len(levels) > 0 {
+				cacheEfforts(c.Resolved.BaseURL, levels)
+				if clamped := clampEffort(req.Effort, levels); clamped != body["reasoning_effort"] {
+					body["reasoning_effort"] = clamped
+					err = postSSE(ctx, url, c.openaiHeaders(), body, c.streamIdle(), handle)
+				}
+			}
+		}
 		closeText()
 		closeReasoning()
 		emitToolCalls()
