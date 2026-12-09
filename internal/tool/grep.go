@@ -13,6 +13,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"github.com/Intellexie/intellexor/internal/store"
 )
 
 var skipDirs = map[string]bool{"node_modules": true, ".git": true, "dist": true, "build": true, "target": true, "__pycache__": true, ".venv": true, "venv": true, ".idea": true, ".next": true, ".nuxt": true}
@@ -26,7 +29,8 @@ func (GrepTool) Description() string {
 - Searches file contents using regular expressions
 - Supports full regex syntax (eg. "log.*Error", "function\s+\w+", etc.)
 - Filter files by pattern with the include parameter (eg. "*.js", "*.{ts,tsx}")
-- Returns file paths and line numbers with matching lines of found files
+- Returns matches as file:line: text entries
+- Each matching line is truncated to 300 characters with the match kept in view
 - Use this tool when you need to find files containing specific patterns
 - If you need to identify/count the number of matches within files, use the Bash tool with 'rg' (ripgrep) directly. Do NOT use 'grep'.
 - When you are doing an open ended search that may require multiple rounds of globbing and grepping, use the Agent tool instead`
@@ -103,6 +107,24 @@ func globToReg(glob string) *regexp.Regexp {
 	return re
 }
 
+// underDataDir reports whether path lies inside the agent's own data dir
+// (session storage, tool output, attachments, ...). Its location is
+// configurable (INTELLEXOR_DATA / XDG_DATA_HOME), so it is resolved at call
+// time rather than hardcoded. Searching it is self-referential and its
+// message-JSON blobs are megabyte-scale single lines that blow the context
+// window, so it is always excluded from search.
+func underDataDir(path string) bool {
+	dataDir := store.DataDir()
+	if dataDir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(dataDir, path)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 func walkFiles(root string, fn func(path string, d fs.DirEntry) bool) {
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -112,9 +134,12 @@ func walkFiles(root string, fn func(path string, d fs.DirEntry) bool) {
 			return nil
 		}
 		if d.IsDir() {
-			if skipDirs[d.Name()] && p != root {
+			if p != root && (skipDirs[d.Name()] || underDataDir(p)) {
 				return fs.SkipDir
 			}
+			return nil
+		}
+		if underDataDir(p) {
 			return nil
 		}
 		if !d.Type().IsRegular() {
@@ -199,7 +224,7 @@ func (GrepTool) Run(c *Ctx, args json.RawMessage) (Result, error) {
 			if re.MatchString(line) {
 				found = true
 				mu.Lock()
-				matches = append(matches, grepMatch{path, lineNo, line})
+				matches = append(matches, grepMatch{path, lineNo, truncateMatchLine(line, re)})
 				mu.Unlock()
 				if len(matches) >= limit {
 					return false
@@ -214,29 +239,71 @@ func (GrepTool) Run(c *Ctx, args json.RawMessage) (Result, error) {
 	}
 	truncated := len(matches) >= limit
 
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].file != matches[j].file {
+			return matches[i].file < matches[j].file
+		}
+		return matches[i].lineNo < matches[j].lineNo
+	})
+
 	var sb strings.Builder
 	if truncated {
 		sb.WriteString(fmt.Sprintf("Found %d matches (more matches available)\n", len(matches)))
 	} else {
 		sb.WriteString(fmt.Sprintf("Found %d matches\n", len(matches)))
 	}
-	byFile := map[string][]grepMatch{}
-	var order []string
 	for _, m := range matches {
-		if _, ok := byFile[m.file]; !ok {
-			order = append(order, m.file)
-		}
-		byFile[m.file] = append(byFile[m.file], m)
-	}
-	sort.Strings(order)
-	for _, f := range order {
-		sb.WriteString("\n" + f + ":\n")
-		for _, m := range byFile[f] {
-			sb.WriteString(fmt.Sprintf("  Line %d: %s\n", m.lineNo, strings.TrimSpace(m.text)))
-		}
+		sb.WriteString(fmt.Sprintf("%s:%d: %s\n", m.file, m.lineNo, strings.TrimSpace(m.text)))
 	}
 	if truncated {
 		sb.WriteString("\n(Results truncated. Consider using a more specific path or pattern.)")
 	}
 	return Result{Title: p.Pattern, Metadata: map[string]any{"matches": len(matches), "truncated": truncated}, Output: sb.String()}, nil
+}
+
+// maxMatchLine caps how much of a matching line is returned. Long-line files
+// (minified JS, message-JSON blobs, ...) otherwise push megabytes into the
+// model's context from a single match.
+const maxMatchLine = 300
+
+// truncateMatchLine shortens line to at most maxMatchLine bytes, keeping the
+// regex match inside the visible window (centered on it when possible).
+func truncateMatchLine(line string, re *regexp.Regexp) string {
+	if len(line) <= maxMatchLine {
+		return line
+	}
+	lo, hi := 0, maxMatchLine
+	if loc := re.FindStringIndex(line); loc != nil {
+		half := (maxMatchLine - (loc[1] - loc[0])) / 2
+		if half < 0 {
+			half = 0
+		}
+		lo = loc[0] - half
+		if lo < 0 {
+			lo = 0
+		}
+		hi = lo + maxMatchLine
+		if hi > len(line) {
+			hi = len(line)
+			lo = hi - maxMatchLine
+			if lo < 0 {
+				lo = 0
+			}
+		}
+	}
+	// don't cut through a multi-byte rune
+	for lo > 0 && !utf8.RuneStart(line[lo]) {
+		lo++
+	}
+	for hi < len(line) && !utf8.RuneStart(line[hi]) {
+		hi++
+	}
+	prefix, suffix := "", ""
+	if lo > 0 {
+		prefix = "…"
+	}
+	if hi < len(line) {
+		suffix = "…"
+	}
+	return prefix + line[lo:hi] + suffix
 }
