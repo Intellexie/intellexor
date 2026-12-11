@@ -141,3 +141,62 @@ func TestStartCardRoutePromptsFullTask(t *testing.T) {
 		t.Errorf("unknown card: status %d, want 400", code)
 	}
 }
+
+// The web UI's edit modal always sends title together with the richer
+// fields (agent/model/description/criteria), so PATCH must apply the
+// title in that branch too — not silently drop it (regression: the
+// title was only honored when sent alone).
+func TestPatchCardTitleWithRicherFields(t *testing.T) {
+	t.Setenv("INTELLEXOR_DATA", t.TempDir())
+	store.ResetDataDirForTest()
+
+	work := t.TempDir()
+	ts := httptest.NewServer(New(work, "test").Handler())
+	t.Cleanup(ts.Close)
+
+	code, body := doReq(t, "POST", ts.URL+"/board/card", `{"title":"Old title"}`)
+	if code != 200 {
+		t.Fatalf("POST /board/card: status %d: %s", code, body)
+	}
+	var card struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(body, &card); err != nil {
+		t.Fatal(err)
+	}
+
+	// the exact body the edit modal sends: title plus always-present
+	// agent/model/description/criteria
+	code, body = doReq(t, "PATCH", ts.URL+"/board/card/"+card.ID,
+		`{"title":"New title","agent":"","model":"","description":"d","criteria":"c"}`)
+	if code != 200 {
+		t.Fatalf("PATCH /board/card: status %d: %s", code, body)
+	}
+	var updated struct {
+		Title string `json:"title"`
+	}
+	if err := json.Unmarshal(body, &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Title != "New title" {
+		t.Fatalf("PATCH response title = %q, want %q", updated.Title, "New title")
+	}
+
+	// and it persisted
+	code, body = doReq(t, "GET", ts.URL+"/board", "")
+	if code != 200 {
+		t.Fatalf("GET /board: status %d: %s", code, body)
+	}
+	var cards []struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+	}
+	if err := json.Unmarshal(body, &cards); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cards {
+		if c.ID == card.ID && c.Title != "New title" {
+			t.Fatalf("board title = %q, want %q", c.Title, "New title")
+		}
+	}
+}

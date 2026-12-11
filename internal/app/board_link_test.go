@@ -347,3 +347,88 @@ func TestBoardToolLinkAction(t *testing.T) {
 		t.Fatalf("expected waiting-column rejection, got %v", err)
 	}
 }
+
+// Agents frequently pass the link reversed — linking the follow-up card to
+// the running one. When the target has already started while the source is
+// still waiting, the tool stores the link the other way round and says so.
+func TestBoardToolLinkReversalCorrected(t *testing.T) {
+	i, s := setupAbortTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	projectID := store.ProjectID(i.Directory)
+	running := linkCard(t, i, s, "Running", "inprogress")
+	followup, err := board.Add(projectID, "Follow-up", board.AddOpts{Isolate: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bt, _ := registryFor(i).Get("board")
+	ctx := &tool.Ctx{SessionID: s.ID, Directory: i.Directory}
+
+	// reversed: the agent wants the follow-up to start after the running
+	// card is done, but passes card=followup target=running
+	res, err := bt.Run(ctx, json.RawMessage(`{"action":"link","card":"`+followup.ID+`","target":"`+running.ID+`"}`))
+	if err != nil {
+		t.Fatalf("reversed link failed: %v", err)
+	}
+	if !strings.Contains(res.Output, "reversed") {
+		t.Fatalf("reversal not explained to the agent: %s", res.Output)
+	}
+	cards, _ := board.Get(projectID)
+	for _, c := range cards {
+		if c.ID == running.ID && c.Link != followup.ID {
+			t.Fatalf("reversed link not corrected on the running card: %+v", c)
+		}
+		if c.ID == followup.ID && c.Link != "" {
+			t.Fatalf("follow-up card must not carry the link: %+v", c)
+		}
+	}
+	// the dependency lives on the follow-up either way
+	for _, c := range cards {
+		if c.ID == followup.ID && (len(c.BlockedBy) != 1 || c.BlockedBy[0] != running.ID) {
+			t.Fatalf("follow-up blockedBy not recorded: %+v", c)
+		}
+	}
+}
+
+// The delete action removes a card outright: links pointing at it are
+// cleared, an explicit ID is required and unknown IDs are rejected.
+func TestBoardToolDeleteAction(t *testing.T) {
+	i, s := setupAbortTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	projectID := store.ProjectID(i.Directory)
+	source := linkCard(t, i, s, "Source", "inprogress")
+	target, err := board.Add(projectID, "Target", board.AddOpts{Isolate: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := board.SetLink(projectID, source.ID, target.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	bt, _ := registryFor(i).Get("board")
+	ctx := &tool.Ctx{SessionID: s.ID, Directory: i.Directory}
+
+	// deleting is never implied: the card ID is required
+	if _, err := bt.Run(ctx, json.RawMessage(`{"action":"delete"}`)); err == nil {
+		t.Fatal("delete without a card ID must fail")
+	}
+	// unknown IDs are rejected
+	if _, err := bt.Run(ctx, json.RawMessage(`{"action":"delete","card":"404"}`)); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("expected not-found error, got %v", err)
+	}
+
+	if _, err := bt.Run(ctx, json.RawMessage(`{"action":"delete","card":"`+target.ID+`"}`)); err != nil {
+		t.Fatalf("delete failed: %v", err)
+	}
+	cards, _ := board.Get(projectID)
+	found := false
+	for _, c := range cards {
+		if c.ID == target.ID {
+			found = true
+		}
+		if c.ID == source.ID && c.Link != "" {
+			t.Fatalf("link to deleted card survived: %+v", c)
+		}
+	}
+	if found {
+		t.Fatal("deleted card still on the board")
+	}
+}

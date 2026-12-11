@@ -144,10 +144,13 @@ func (s *Server) patchBoardCard(w http.ResponseWriter, r *http.Request) *apiErro
 		writeJSON(w, 200, card)
 		return nil
 	}
-	// the richer card fields (agent/model/description/criteria/attachments)
+	// the richer card fields (title/agent/model/description/criteria/attachments)
 	// and the dependency list are plain edits under one lock
-	if body.Agent != nil || body.Model != nil || body.Description != nil || body.Criteria != nil || body.BlockedBy != nil || body.Attachments != nil {
+	if body.Agent != nil || body.Model != nil || body.Description != nil || body.Criteria != nil || body.BlockedBy != nil || body.Attachments != nil || body.Title != nil {
 		card, err := board.Edit(s.boardProjectID(r), r.PathValue("cardID"), func(c *board.Card) error {
+			if body.Title != nil {
+				c.Title = *body.Title
+			}
 			if body.Agent != nil {
 				c.Agent = *body.Agent
 			}

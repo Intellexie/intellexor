@@ -54,7 +54,7 @@ func (BoardTool) Description() string {
 - Use action "add" to create a follow-up card for work that is out of scope for the current task.
 - Use action "edit" to refine a card that is still waiting in planning or open (title, description, criteria, agent, model, isolate, blockedBy) instead of recreating it.
 - Use action "watch" when your work depends on another card: you receive a message on behalf of the user as soon as that card is marked done.
-- Use action "link" to chain a follow-up card to this one: when this card is moved to done, the target card starts automatically in a fresh session (only cards still waiting in planning or open can be targeted). "blockedBy" (on add) declares dependencies the other way round: a card with blockers only starts once all of them are done.
+- Use action "link" to chain a follow-up card to this one: when this card is moved to done, the target card starts automatically in a fresh session (only cards still waiting in planning or open can be targeted). The link lives on the card that must finish first: to make card B start after card A is done, pass {"action": "link", "card": "A", "target": "B"}. "blockedBy" (on add) declares dependencies the other way round: a card with blockers only starts once all of them are done.
 - Use action "start" to begin work on a card in a fresh session, exactly like the user clicking Start on the board.
 - Use action "approve"/"reject" on a card in the review column: approve moves it to done, reject sends it back to inprogress with the review findings as the next prompt.
 
@@ -64,11 +64,12 @@ func (BoardTool) Description() string {
 - "add": creates a card with "title" in a waiting column — "column" "planning" or "open" (default; move it afterwards to start work). Optional: "description", "criteria" (acceptance criteria), "agent", "model" ("provider/model"), "blockedBy" (array of card IDs), "isolate".
 - "edit": changes fields on a card that is still waiting in planning or open: "title", "description", "criteria", "agent", "model", "isolate", "blockedBy" (empty array clears the dependencies). Only pass the fields you want to change; started or finished cards cannot be edited.
 - "watch" / "unwatch": start/stop watching a card — pass "card" to watch a specific card by ID, or omit it to use the card linked to the current session. Watchers are messaged when the card is marked done. Watching the card linked to this session is rejected: you are already working on it.
-- "link" / "unlink": point "card" (or the session's card) at "target" so the target starts automatically when the card is done; "unlink" removes the link.
+- "link" / "unlink": chain cards so one starts automatically when another finishes. The link lives on the card that must finish first and points at the card that starts next: to make card B start after card A is done, pass {"action": "link", "card": "A", "target": "B"} (A may be the card linked to this session). Passing it reversed is corrected automatically when the direction is detectable (the intended follow-up is still waiting while the other card already started) — but when both cards are still waiting, get the direction right. "unlink" removes the link.
 - "schedule": set a timed start on a card — a background scheduler starts it (exactly like "start") when the time passes. Only cards still waiting in planning or open can be scheduled; startAt 0 clears the schedule.
 - "start": start a new agent session on card "card"; the card's title becomes the new session's task. The orchestrator agent automatically watches every card it started.
 - "approve" / "reject": resolve a card waiting in review — approve moves it to done (merging its worktree when isolated), reject returns it to inprogress and prompts its session with the findings.
-- "merge": merge the card's worktree branch into the repository and remove the worktree (cards started with worktree isolation only).`
+- "merge": merge the card's worktree branch into the repository and remove the worktree (cards started with worktree isolation only).
+- "delete": permanently remove card "card" — links pointing at it are cleared and blockers referencing it are lifted. There is no undo; the card ID is required (the session's card is never implied).`
 }
 
 func (BoardTool) Schema() map[string]any {
@@ -77,12 +78,12 @@ func (BoardTool) Schema() map[string]any {
 		"properties": map[string]any{
 			"action": map[string]any{
 				"type":        "string",
-				"enum":        []any{"list", "move", "add", "edit", "watch", "unwatch", "link", "unlink", "schedule", "start", "approve", "reject", "merge"},
+				"enum":        []any{"list", "move", "add", "edit", "watch", "unwatch", "link", "unlink", "schedule", "start", "approve", "reject", "merge", "delete"},
 				"description": "The board operation to perform",
 			},
 			"card": map[string]any{
 				"type":        "string",
-				"description": "Card ID to move, edit, watch/unwatch, link/unlink, approve/reject or start. Omit for move/watch/unwatch/link/unlink to use the card linked to the current session.",
+				"description": "Card ID to move, edit, watch/unwatch, link/unlink, approve/reject, start or delete. Omit for move/watch/unwatch/link/unlink to use the card linked to the current session; delete requires an explicit ID.",
 			},
 			"column": map[string]any{
 				"type":        "string",
@@ -116,7 +117,7 @@ func (BoardTool) Schema() map[string]any {
 			},
 			"target": map[string]any{
 				"type":        "string",
-				"description": "Card ID to link to (action link): it starts automatically when the source card is done",
+				"description": "Card ID to link to (action link): the card that must finish first is \"card\"; when it is done, the target starts automatically",
 			},
 			"startAt": map[string]any{
 				"type":        "integer",
@@ -385,6 +386,44 @@ func (t BoardTool) Run(c *Ctx, args json.RawMessage) (Result, error) {
 		} else if target == "" {
 			return Result{}, errors.New("link requires a target card ID (see action list)")
 		}
+		// Agents frequently pass the link reversed — linking the follow-up
+		// to the running card instead of the other way round. When the
+		// target has already left a waiting column while the source is
+		// still waiting, the only sensible reading is the reverse (a link
+		// from a waiting card to a started one could never fire), so store
+		// it the other way round and say so.
+		note := ""
+		if p.Action == "link" && target != id {
+			cards, err := board.Get(projectID)
+			if err != nil {
+				return Result{}, err
+			}
+			var src, dst *board.Card
+			for i := range cards {
+				switch cards[i].ID {
+				case id:
+					src = &cards[i]
+				case target:
+					dst = &cards[i]
+				}
+			}
+			if src == nil {
+				return Result{}, fmt.Errorf("card not found: %s (use action list to see card IDs)", id)
+			}
+			if dst == nil {
+				return Result{}, fmt.Errorf("target card not found: %s (use action list to see card IDs)", target)
+			}
+			if !board.IsWaiting(dst.Column) && board.IsWaiting(src.Column) {
+				id, target = target, id
+				if dst.Column == "done" {
+					note = fmt.Sprintf("The link was passed reversed (card %s is still waiting but target %s is already done), so it was stored the other way round. Card %s is done already, so card %s will not start automatically — start it when ready (its dependency is recorded as satisfied). ", dst.ID, src.ID, src.ID, dst.ID)
+				} else {
+					note = fmt.Sprintf("The link was passed reversed (card %s is still waiting but target %s already started), so it was stored the other way round: when card %s (%q) is done, card %s (%q) starts. ", dst.ID, src.ID, src.ID, src.Title, dst.ID, dst.Title)
+				}
+			} else if board.IsWaiting(dst.Column) && board.IsWaiting(src.Column) {
+				note = fmt.Sprintf("Both cards are still waiting — double-check the direction: this link starts card %s (%q) when card %s (%q) is done. ", dst.ID, dst.Title, src.ID, src.Title)
+			}
+		}
 		card, err := board.SetLink(projectID, id, target)
 		if err == board.ErrNotFound {
 			return Result{}, fmt.Errorf("card not found: %s (use action list to see card IDs)", id)
@@ -406,7 +445,7 @@ func (t BoardTool) Run(c *Ctx, args json.RawMessage) (Result, error) {
 		return Result{
 			Title:    "Linked to card " + target,
 			Metadata: map[string]any{"card": card},
-			Output:   fmt.Sprintf("Card %s (%q) is now linked to card %s: when it is moved to done, that card starts automatically in a fresh session.", card.ID, card.Title, target),
+			Output:   note + fmt.Sprintf("Card %s (%q) is now linked to card %s: when it is moved to done, that card starts automatically in a fresh session.", card.ID, card.Title, target),
 		}, nil
 
 	case "schedule":
@@ -556,8 +595,36 @@ func (t BoardTool) Run(c *Ctx, args json.RawMessage) (Result, error) {
 			Output:   fmt.Sprintf("Card %s (%q): its worktree branch was merged into the repository and the worktree was removed.", card.ID, card.Title),
 		}, nil
 
+	case "delete":
+		if p.Card == "" {
+			return Result{}, errors.New("delete requires a card ID (see action list) — deleting is permanent, so the session's card is never implied")
+		}
+		title := ""
+		cards, err := board.Get(projectID)
+		if err != nil {
+			return Result{}, err
+		}
+		for _, c := range cards {
+			if c.ID == p.Card {
+				title = c.Title
+				break
+			}
+		}
+		if title == "" {
+			return Result{}, fmt.Errorf("card not found: %s (use action list to see card IDs)", p.Card)
+		}
+		if err := board.Delete(projectID, p.Card); err != nil {
+			return Result{}, err
+		}
+		t.notify()
+		return Result{
+			Title:    "Deleted card " + p.Card,
+			Metadata: map[string]any{"deleted": p.Card},
+			Output:   fmt.Sprintf("Card %s (%q) deleted: links pointing at it were cleared and blockers referencing it were lifted.", p.Card, title),
+		}, nil
+
 	default:
-		return Result{}, fmt.Errorf("unknown action %q (valid: list, move, add, edit, watch, unwatch, link, unlink, schedule, start, approve, reject, merge)", p.Action)
+		return Result{}, fmt.Errorf("unknown action %q (valid: list, move, add, edit, watch, unwatch, link, unlink, schedule, start, approve, reject, merge, delete)", p.Action)
 	}
 }
 
