@@ -114,6 +114,7 @@ func (s *Server) configEntries(w http.ResponseWriter, r *http.Request) *apiError
 		"mcp":           mcpServers,
 		"builtin":       builtin,
 		"default_model": mergedConfig(in.Directory).Model,
+		"small_model":   merged.SmallModel,
 	})
 	return nil
 }
@@ -457,6 +458,54 @@ func (s *Server) postConfigAgentOrder(w http.ResponseWriter, r *http.Request) *a
 		if err := writeConfigPath(entryFile, []string{"agent", name}, entry); err != nil {
 			return badRequest(err.Error())
 		}
+	}
+	config.InvalidateGlobal()
+	writeTrue(w)
+	return nil
+}
+
+// putConfigSmallModel sets the top-level "small_model" key (the lightweight
+// model used for background tasks like session titles) in a chosen config
+// file. Body: { "file": "<config path>", "model": "provider/model" }.
+func (s *Server) putConfigSmallModel(w http.ResponseWriter, r *http.Request) *apiError {
+	in := s.Instance(directoryOf(r))
+	var body struct {
+		File  string `json:"file"`
+		Model string `json:"model"`
+	}
+	if e := decodeBody(r, &body); e != nil {
+		return e
+	}
+	if body.File == "" {
+		return badRequest("file is required")
+	}
+	if body.Model == "" {
+		return badRequest("model is required")
+	}
+	if !knownConfigFile(in.Directory, in.Worktree, body.File) {
+		return badRequest(fmt.Sprintf("%q is not a known config file for this project", body.File))
+	}
+	if err := writeConfigPath(body.File, []string{"small_model"}, body.Model); err != nil {
+		return badRequest(err.Error())
+	}
+	config.InvalidateGlobal()
+	writeTrue(w)
+	return nil
+}
+
+// deleteConfigSmallModel removes the top-level "small_model" key from a
+// config file (?file=<config path>), falling back to the default model.
+func (s *Server) deleteConfigSmallModel(w http.ResponseWriter, r *http.Request) *apiError {
+	in := s.Instance(directoryOf(r))
+	file := r.URL.Query().Get("file")
+	if file == "" {
+		return badRequest("file query parameter is required")
+	}
+	if !knownConfigFile(in.Directory, in.Worktree, file) {
+		return badRequest(fmt.Sprintf("%q is not a known config file for this project", file))
+	}
+	if err := writeConfigPath(file, []string{"small_model"}, nil); err != nil {
+		return badRequest(err.Error())
 	}
 	config.InvalidateGlobal()
 	writeTrue(w)

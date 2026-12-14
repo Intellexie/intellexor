@@ -145,6 +145,8 @@ func (s *Server) Handler() http.Handler {
 	handle("PUT /config/mcp/{name}", s.putConfigMCP)
 	handle("DELETE /config/mcp/{name}", s.deleteConfigMCP)
 	handle("POST /config/agent-order", s.postConfigAgentOrder)
+	handle("PUT /config/small-model", s.putConfigSmallModel)
+	handle("DELETE /config/small-model", s.deleteConfigSmallModel)
 	handle("POST /provider/{providerID}/oauth/authorize", func(w http.ResponseWriter, r *http.Request) *apiError {
 		writeJSON(w, 200, nil)
 		return nil

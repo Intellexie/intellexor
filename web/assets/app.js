@@ -7818,6 +7818,50 @@ function renderSettingsGeneral(content) {
   layoutRow.appendChild(laySeg);
   content.appendChild(layoutRow);
 
+  // Small model: the lightweight model used for background tasks like
+  // generating session titles. Same picker as the chat composer; the choice
+  // is written into a config file (top-level "small_model" key).
+  content.appendChild(el("h3", "set-h", "Models"));
+  const smField = el("div", "m-field");
+  smField.appendChild(el("label", "m-label", "Small model"));
+  const smBtn = el("button", "c-select");
+  smBtn.innerHTML = `<span class="name">Loading…</span>${ICONS.chev}`;
+  smField.appendChild(smBtn);
+  smField.appendChild(el("div", "m-sub", "A smaller, cheaper model for background tasks like generating session titles for new chats. Leave unset to use the default model."));
+  content.appendChild(smField);
+  const smFileSel = el("select", "m-select");
+  content.appendChild(setField("Save to", smFileSel, "Config file the small model is written to."));
+  fillConfigFileSelect(smFileSel).catch(() => {});
+
+  let smallModel = ""; // effective "provider/model" from the merged config
+  const setSmallModelLabel = () => {
+    smBtn.innerHTML = `<span class="name">${esc(smallModel || "Default model")}</span>${ICONS.chev}`;
+  };
+  smBtn.onclick = (e) => {
+    e.stopPropagation();
+    const slash = smallModel.indexOf("/");
+    const cur = slash > 0 ? { providerID: smallModel.slice(0, slash), modelID: smallModel.slice(slash + 1) } : null;
+    openModelPicker(smBtn, cur, async (sel) => {
+      const file = smFileSel.value;
+      if (!file) { toast("No config file available", true); return; }
+      try {
+        if (sel) {
+          await api("PUT", "/config/small-model", { file, model: sel.providerID + "/" + sel.modelID });
+          smallModel = sel.providerID + "/" + sel.modelID;
+        } else {
+          await del("/config/small-model?file=" + encodeURIComponent(file));
+          smallModel = "";
+        }
+        setSmallModelLabel();
+      } catch (err) {
+        toast("Failed to save small model: " + (err.message || String(err)), true);
+      }
+    }, true);
+  };
+  fetchConfigEntries()
+    .then((entries) => { smallModel = entries.small_model || ""; setSmallModelLabel(); })
+    .catch(() => setSmallModelLabel());
+
   content.appendChild(el("h3", "set-h", "About"));
   const about = el("div", "m-row");
   about.appendChild(el("div", "m-label", "Version"));
