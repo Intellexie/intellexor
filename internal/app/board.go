@@ -191,7 +191,14 @@ func promptWatcher(i *Instance, s *session.Session, card board.Card) {
 		msg = fmt.Sprintf("Ticket %s is done.", card.ID)
 	}
 	raw, _ := json.Marshal(map[string]any{"type": "text", "text": msg})
-	_, _ = i.Prompt(s, PromptInput{Parts: []json.RawMessage{raw}})
+	in := PromptInput{Parts: []json.RawMessage{raw}}
+	// run on the model the user last picked in the session's composer, same
+	// as alarm wake-ups — not the model the session was created with
+	if sel, variant := lastComposerModel(i, s); sel != nil {
+		in.Model = sel
+		in.Variant = variant
+	}
+	_, _ = i.Prompt(s, in)
 }
 
 // errCardNotOpen is returned by startCard when the card is no longer waiting

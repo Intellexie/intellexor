@@ -152,6 +152,26 @@ func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInp
 	// wins, else the session's persisted model variant ("" = provider default)
 	variant := variantOf(in.Variant, s.Model)
 
+	// the composer's pick becomes the session's model: prompts injected on
+	// the user's behalf (alarm wake-ups, board watchers) and compaction
+	// resolve from the session, so they must see the model the user last
+	// used in the composer — not the one the session was created with. An
+	// effort-only change (no model switch) updates the persisted variant the
+	// same way. Skipped when nothing changed, to keep prompts off the disk.
+	if sel := in.Model; sel != nil && sel.ProviderID != "" && sel.ModelID != "" {
+		if s.Model == nil || s.Model.ProviderID != sel.ProviderID || s.Model.ID != sel.ModelID || s.Model.Variant != variant {
+			s.Model = &session.ModelRef{ProviderID: sel.ProviderID, ID: sel.ModelID, Variant: variant}
+			if err := i.Mgr.Save(s); err == nil {
+				i.Hub.Publish("session.updated", map[string]any{"sessionID": s.ID, "info": *s})
+			}
+		}
+	} else if in.Variant != "" && s.Model != nil && s.Model.Variant != in.Variant {
+		s.Model.Variant = in.Variant
+		if err := i.Mgr.Save(s); err == nil {
+			i.Hub.Publish("session.updated", map[string]any{"sessionID": s.ID, "info": *s})
+		}
+	}
+
 	// user message
 	userMsg := session.UserMessage{
 		ID:        in.MessageID,
@@ -382,6 +402,27 @@ func resolveModelSel(sel *ModelSel, sm *session.ModelRef) (string, string) {
 		return sm.ProviderID, sm.ID
 	}
 	return "", ""
+}
+
+// lastComposerModel returns the model the user last used in this session's
+// composer — recorded on the most recent user message — plus its effort
+// variant. Prompts injected on the user's behalf (alarm wake-ups, board
+// watchers) pass it explicitly so they run on the model the user picked,
+// not the one the session was created with. Returns nil when the session
+// has no user message carrying a model.
+func lastComposerModel(i *Instance, s *session.Session) (*ModelSel, string) {
+	msgs, err := i.Mgr.LoadMessages(s)
+	if err != nil {
+		return nil, ""
+	}
+	for j := len(msgs) - 1; j >= 0; j-- {
+		u, ok := msgs[j].Info.(session.UserMessage)
+		if !ok || u.Model.ProviderID == "" || u.Model.ModelID == "" {
+			continue
+		}
+		return &ModelSel{ProviderID: u.Model.ProviderID, ModelID: u.Model.ModelID}, u.Model.Variant
+	}
+	return nil, ""
 }
 
 func firstUserMessage(i *Instance, s *session.Session) bool {

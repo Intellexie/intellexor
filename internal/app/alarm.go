@@ -123,5 +123,12 @@ func fireAlarm(i *Instance, a alarm.Alarm) {
 		text += "\n\n" + a.Note
 	}
 	raw, _ := json.Marshal(map[string]any{"type": "text", "text": text})
-	_, _ = target.Prompt(sess, PromptInput{Parts: []json.RawMessage{raw}})
+	in := PromptInput{Parts: []json.RawMessage{raw}}
+	// run on the model the user last picked in the composer (recorded on
+	// the newest user message) — not the model the session was created with
+	if sel, variant := lastComposerModel(target, sess); sel != nil {
+		in.Model = sel
+		in.Variant = variant
+	}
+	_, _ = target.Prompt(sess, in)
 }
