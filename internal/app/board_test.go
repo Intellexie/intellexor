@@ -310,3 +310,106 @@ func TestStartCardPromptsAttachments(t *testing.T) {
 		t.Fatal("card attachment was not prompted as a file part")
 	}
 }
+
+// Restarting a card whose session is gone must create a fresh session —
+// however the link went stale: the card was moved back to a waiting column
+// (the link is kept there so the conversation stays viewable) and the
+// session was deleted, or the session was deleted while the card was still
+// in progress. The stale link is replaced, never rejected.
+func TestStartCardReplacesStaleSessionLink(t *testing.T) {
+	i, _ := setupAbortTest(t, textSSE("Done."))
+	projectID := store.ProjectID(i.Directory)
+	open := "open"
+	// waitPrompt lets the async start prompt finish before the session is
+	// deleted, so no background write races the removal: wait for the reply
+	// and then for the session to go idle (the prompt goroutine, including
+	// background title generation, is done by then).
+	waitPrompt := func(id string) {
+		sess, err := i.Mgr.Find(id)
+		if err != nil {
+			return
+		}
+		waitUntil(t, 5*time.Second, func() bool { return watcherReplied(i, sess, "Done.") })
+		waitIdle(t, i, id)
+	}
+
+	// variant 1: move back to open (link kept), then delete the session
+	card, err := board.Add(projectID, "Restartable", board.AddOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessID, err := startCard(i, projectID, card.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitPrompt(sessID) // the run finishes before the card is moved back
+	if _, err := board.Update(projectID, card.ID, nil, &open, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := cardByID(t, i, projectID, card.ID); c.SessionID != sessID {
+		t.Fatalf("move back lost the link: %q, want %q", c.SessionID, sessID)
+	}
+	if sess, err := i.Mgr.Find(sessID); err == nil {
+		if err := i.Mgr.Delete(sess); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sessID2, err := startCard(i, projectID, card.ID)
+	if err != nil {
+		t.Fatalf("start after deleting the linked session: %v", err)
+	}
+	if sessID2 == sessID {
+		t.Fatal("start reused the deleted session")
+	}
+	waitPrompt(sessID2)
+	if c, _ := cardByID(t, i, projectID, card.ID); c.Column != "inprogress" || c.SessionID != sessID2 {
+		t.Fatalf("card after restart = %q/%q, want inprogress/%q", c.Column, c.SessionID, sessID2)
+	}
+
+	// variant 2: delete the session while the card is in progress, then
+	// move back and start
+	card2, err := board.Add(projectID, "Restartable 2", board.AddOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessIDa, err := startCard(i, projectID, card2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitPrompt(sessIDa) // finish the run before the session is deleted
+	if sess, err := i.Mgr.Find(sessIDa); err == nil {
+		_ = i.Mgr.Delete(sess)
+	}
+	if _, err := board.Update(projectID, card2.ID, nil, &open, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := startCard(i, projectID, card2.ID); err != nil {
+		t.Fatalf("start after delete-then-move-back: %v", err)
+	}
+
+	// variant 3: the linked session still exists (a run moved back before
+	// its deletion) — start aborts it and creates a fresh one
+	card3, err := board.Add(projectID, "Restartable 3", board.AddOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessID3, err := startCard(i, projectID, card3.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitPrompt(sessID3) // finish the run before the card is moved back
+	if _, err := board.Update(projectID, card3.ID, nil, &open, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := i.Mgr.Find(sessID3); err != nil {
+		t.Fatalf("linked session missing: %v", err)
+	}
+	sessID3b, err := startCard(i, projectID, card3.ID)
+	if err != nil {
+		t.Fatalf("start with a live linked session: %v", err)
+	}
+	if sessID3b == sessID3 {
+		t.Fatal("start reused the linked session")
+	}
+	waitPrompt(sessID3b)
+}

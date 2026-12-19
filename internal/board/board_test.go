@@ -142,20 +142,23 @@ func TestStopReturnsCardToOpenAndFiresOnStopped(t *testing.T) {
 	}
 	defer func() { OnStopped = prev }()
 
-	// drag back to open: no explicit sessionID — the server clears it
+	// drag back to open: the agent is stopped, but the session link is
+	// KEPT — the conversation stays viewable and the card offers an
+	// explicit unlink; a fresh Start replaces the link
 	open := "open"
 	updated, err := Update(projectID, card.ID, nil, &open, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.SessionID != "" {
-		t.Fatalf("session link survived the stop: %q", updated.SessionID)
+	if updated.SessionID != sess {
+		t.Fatalf("session link lost on stop: %q, want %q", updated.SessionID, sess)
 	}
 	if stopped != sess {
 		t.Fatalf("OnStopped sessionID = %q, want %q", stopped, sess)
 	}
 
-	// the card is waiting and unowned again: a fresh session can take it
+	// the card is waiting again: a fresh session can take it, replacing the
+	// kept link
 	sessB := "sess-b"
 	if _, err := Update(projectID, card.ID, nil, &col, nil, &sessB); err != nil {
 		t.Fatalf("re-starting a stopped card: %v", err)
@@ -183,8 +186,8 @@ func TestStopReturnsCardToOpenAndFiresOnStopped(t *testing.T) {
 
 // The planning column is a waiting column like open: cards can be created
 // there, linked to sessions, scheduled and targeted by done-links — and
-// moving a card back to planning stops it (clears the session link and
-// fires OnStopped) just like moving it back to open.
+// moving a card back to planning stops it (fires OnStopped, keeps the
+// session link) just like moving it back to open.
 func TestPlanningColumnBehavesLikeOpen(t *testing.T) {
 	projectID := setup(t)
 
@@ -226,7 +229,7 @@ func TestPlanningColumnBehavesLikeOpen(t *testing.T) {
 		t.Fatalf("startAt %d survived the start, want 0", c.StartAt)
 	}
 
-	// moving back to planning stops the card: session link cleared, hook fired
+	// moving back to planning stops the card: hook fired, link kept
 	stopped := make(chan string, 1)
 	OnStopped = func(_ string, sessionID string) { stopped <- sessionID }
 	defer func() { OnStopped = nil }()
@@ -236,7 +239,65 @@ func TestPlanningColumnBehavesLikeOpen(t *testing.T) {
 	if got := <-stopped; got != sess {
 		t.Fatalf("OnStopped fired with %q, want %q", got, sess)
 	}
+	if c, _ := findCard(projectID, card.ID); c.SessionID != sess {
+		t.Fatalf("session link = %q, want %q kept after the move back to planning", c.SessionID, sess)
+	}
+}
+
+// DetachSession clears the session link (and the review-session link) of
+// every card referencing the session — the cleanup that runs when a session
+// is deleted, so no card keeps pointing at a conversation that is gone.
+func TestDetachSession(t *testing.T) {
+	projectID := setup(t)
+
+	card, err := Add(projectID, "Linked", AddOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	review, err := Add(projectID, "Reviewing", AddOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelated, err := Add(projectID, "Unrelated", AddOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sess := "ses_gone"
+	inprogress := "inprogress"
+	if _, err := Update(projectID, card.ID, nil, &inprogress, nil, &sess); err != nil {
+		t.Fatal(err)
+	}
+	// set the review-session link directly through Edit
+	if _, err := Edit(projectID, review.ID, func(c *Card) error { c.ReviewSessionID = sess; return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err := DetachSession(projectID, sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changed) != 2 {
+		t.Fatalf("DetachSession changed %v, want both linked cards", changed)
+	}
+	for _, id := range changed {
+		if id != card.ID && id != review.ID {
+			t.Fatalf("unexpected card %q detached", id)
+		}
+	}
 	if c, _ := findCard(projectID, card.ID); c.SessionID != "" {
-		t.Fatalf("session link %q survived the move back to planning", c.SessionID)
+		t.Fatalf("session link %q survived DetachSession", c.SessionID)
+	}
+	if c, _ := findCard(projectID, review.ID); c.ReviewSessionID != "" {
+		t.Fatalf("review-session link %q survived DetachSession", c.ReviewSessionID)
+	}
+	if c, _ := findCard(projectID, unrelated.ID); c.SessionID != "" || c.ReviewSessionID != "" {
+		t.Fatalf("unrelated card touched: %+v", c)
+	}
+
+	// detaching again is a no-op
+	changed, err = DetachSession(projectID, sess)
+	if err != nil || len(changed) != 0 {
+		t.Fatalf("second DetachSession = %v, %v; want none", changed, err)
 	}
 }

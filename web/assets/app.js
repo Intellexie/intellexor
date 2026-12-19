@@ -314,6 +314,7 @@ const ICONS = {
   clock: svg('<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>', 12),
   pause: svg('<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>', 12),
   trash: svg('<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/>', 12),
+  unlink: svg('<path d="M8.5 7H7a5 5 0 0 0-1.9 9.6"/><path d="M15.5 17H17a5 5 0 0 0 1.9-9.6"/><path d="M4 4l16 16"/>', 12),
   burger: svg('<path d="M4 6h16M4 12h16M4 18h16"/>', 14),
 };
 
@@ -2553,21 +2554,25 @@ function renderSidebar() {
   // session store, and pending tabs (sessions not created yet, e.g. when the
   // create failed) are rendered alongside them so both views always show
   // the same set of sessions.
+  const q = sessionSearchQuery.trim().toLowerCase();
+  const matches = (title) => !q || (title || "").toLowerCase().includes(q);
   const items = [];
   const archivedItems = [];
   for (const s of S.sessions) {
     if (s.parentID) continue;
-    if (s.time && s.time.archived) { archivedItems.push({ id: s.id, title: s.title, updated: s.time.updated, sess: s }); continue; }
-    items.push({ id: s.id, title: s.title, updated: s.time.updated, sess: s });
+    if (s.time && s.time.archived) { if (matches(s.title)) archivedItems.push({ id: s.id, title: s.title, updated: s.time.updated, sess: s }); continue; }
+    if (matches(s.title)) items.push({ id: s.id, title: s.title, updated: s.time.updated, sess: s });
   }
   for (const id of S.tabs) {
     if (!isPendingTab(id)) continue;
-    items.push({ id, title: "New session", updated: Date.now(), pending: true });
+    if (matches("New session")) items.push({ id, title: "New session", updated: Date.now(), pending: true });
   }
   items.sort((a, b) => b.updated - a.updated);
   archivedItems.sort((a, b) => b.updated - a.updated);
   if (!items.length && !archivedItems.length) {
-    list.appendChild(el("div", "empty-sessions", "Nothing here yet<br>Create a session to get started"));
+    list.appendChild(el("div", "empty-sessions", q
+      ? `No sessions matching "${esc(sessionSearchQuery.trim())}"`
+      : "Nothing here yet<br>Create a session to get started"));
     return;
   }
   if (!items.length) {
@@ -2684,6 +2689,35 @@ async function deleteSessionConfirm(s) {
 // Collapsed "Archived" section at the bottom of the sidebar: every archived
 // chat with Restore (unarchive) and Delete (permanent) actions.
 let archivedOpen = false;
+
+// Sidebar session search: a plain client-side title filter. Kept as a module
+// variable (not persisted) so the box is always empty on a fresh page load.
+let sessionSearchQuery = "";
+
+function initSessionSearch() {
+  const input = $("#session-search");
+  const clear = $("#session-search-clear");
+  input.addEventListener("input", () => {
+    sessionSearchQuery = input.value;
+    clear.hidden = !input.value;
+    renderSidebar();
+  });
+  clear.onclick = () => {
+    input.value = "";
+    sessionSearchQuery = "";
+    clear.hidden = true;
+    renderSidebar();
+    input.focus();
+  };
+  // Escape clears the filter (and blurs) so keyboard users can bail out fast.
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (input.value) { clear.onclick(); }
+      else input.blur();
+    }
+    e.stopPropagation(); // don't leak into global shortcuts while typing
+  });
+}
 
 function renderArchivedSection(list, archivedItems) {
   const head = el("button", "archived-head");
@@ -5187,6 +5221,21 @@ async function viewCard(c) {
   navigate("/" + c.sessionID);
 }
 
+// Remove a card's session link without moving it. Waiting cards keep their
+// session link after being moved back from In Progress (so the conversation
+// that worked on them stays viewable) — this is the explicit way to drop
+// that link. Start afterwards creates a fresh session either way.
+async function unlinkCardSession(c) {
+  try {
+    await patch("/board/card/" + c.id, { sessionID: "" });
+    await loadBoard();
+    renderBoard();
+    toast("Session unlinked from card #" + c.id);
+  } catch (err) {
+    toast(err.message || String(err), true);
+  }
+}
+
 function boardCardsIn(column) {
   return boardCards.filter((c) => c.column === column).sort((a, b) => a.order - b.order);
 }
@@ -5555,7 +5604,8 @@ function boardCardNode(c) {
   // cards are finished — restarting them makes no sense.
   if (isWaitingCol(c.column)) {
     const start = el("button", "kanban-card-btn", ICONS.play + "<span>Start</span>");
-    start.title = "Start the agent on this card in a new session";
+    start.title = "Start the agent on this card in a new session" +
+      (c.sessionID ? " (replaces the linked session)" : "");
     start.onclick = async (e) => {
       e.stopPropagation();
       start.disabled = true;
@@ -5576,6 +5626,17 @@ function boardCardNode(c) {
     view.title = "Open the session working on this card";
     view.onclick = (e) => { e.stopPropagation(); viewCard(c); };
     actions.appendChild(view);
+    // A waiting card that was moved back from In Progress keeps its session
+    // link (the conversation stays viewable) — offer a small unlink so the
+    // link can be dropped explicitly. In Progress cards are actively owned
+    // by their session; unlinking those goes through the stop flow (drag
+    // back to a waiting column).
+    if (isWaitingCol(c.column)) {
+      const unlink = el("button", "kanban-card-btn kanban-card-unlink", ICONS.unlink);
+      unlink.title = "Unlink the session from this card (the card stays here; Start creates a fresh session)";
+      unlink.onclick = (e) => { e.stopPropagation(); unlinkCardSession(c); };
+      actions.appendChild(unlink);
+    }
   }
   // review stage: approve resolves the card as done (merging an isolated
   // worktree), reject sends it back to In Progress with the findings as
@@ -6139,6 +6200,15 @@ function openCardDetailsModal(c) {
       view.title = "Open the session working on this card";
       view.onclick = () => { ov.remove(); viewCard(c); };
       actions.appendChild(view);
+      // waiting cards keep the link of a moved-back run — offer the unlink
+      // here too (an In Progress card is owned by its session; stop it by
+      // dragging it back to a waiting column instead)
+      if (isWaitingCol(c.column)) {
+        const un = el("button", "btn ghost", ICONS.unlink + "<span>Unlink session</span>");
+        un.title = "Remove the session link; the card stays here and Start creates a fresh session";
+        un.onclick = () => { ov.remove(); unlinkCardSession(c); };
+        actions.appendChild(un);
+      }
     }
     const close = el("button", "btn primary", "Close");
     close.onclick = () => ov.remove();
@@ -6211,10 +6281,9 @@ async function moveBoardCard(id, column, beforeID) {
   // optimistic: reposition locally, then reconcile with the server
   col.splice(targetIdx, 0, card);
   col.forEach((c, i) => { c.column = column; c.order = i; });
-  // returning to a waiting column stops the card: the server clears its
-  // session link (and aborts the agent) — mirror that locally so Start is
-  // offered at once
-  if (isWaitingCol(column)) card.sessionID = "";
+  // returning to a waiting column stops the card (the server aborts the
+  // agent) but KEEPS the session link — the conversation stays viewable and
+  // the card offers View + unlink; Start creates a fresh session either way
   renderBoard();
   try {
     await patch("/board/card/" + id, { column, before: beforeID || "" });
@@ -8947,6 +9016,7 @@ async function boot() {
   }
 
   $("#btn-new-session").onclick = () => newSessionTab();
+  initSessionSearch();
   $("#rail-new").onclick = () => openWorkspacePicker();
   $("#rail-settings").onclick = () => openSettings();
   $("#rail-sidebar").onclick = () => setSidebar(!S.sidebarOpen);

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Intellexie/intellexor/internal/app"
+	"github.com/Intellexie/intellexor/internal/board"
 	"github.com/Intellexie/intellexor/internal/session"
 	"github.com/Intellexie/intellexor/internal/util"
 )
@@ -93,6 +94,13 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) *apiError
 	in.Abort(sess.ID)
 	if err := in.Mgr.Delete(sess); err != nil {
 		return badRequest(err.Error())
+	}
+	// Detach any card still linked to the deleted session, so no card keeps
+	// pointing at a conversation that no longer exists (a stale View button,
+	// and a card that could not be started again). A board broadcast makes
+	// connected clients drop the stale link.
+	if _, err := board.DetachSession(sess.ProjectID, sess.ID); err == nil {
+		in.Hub.Publish("board.updated", map[string]any{"directory": in.Directory})
 	}
 	in.Hub.Publish("session.deleted", map[string]any{"sessionID": sess.ID, "info": *sess})
 	writeTrue(w)

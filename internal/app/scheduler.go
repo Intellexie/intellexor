@@ -68,7 +68,10 @@ func sweepProject(i *Instance, projectID string, now int64) {
 		return
 	}
 	for _, c := range cards {
-		if !board.IsWaiting(c.Column) || c.SessionID != "" || c.StartAt == 0 || c.StartAt > now {
+		// a waiting card's session link (if any) is historical — the agent
+		// was aborted when the card was moved back — so it does not block a
+		// scheduled start; startCard replaces the link
+		if !board.IsWaiting(c.Column) || c.StartAt == 0 || c.StartAt > now {
 			continue
 		}
 		if _, err := startCard(i, projectID, c.ID); err != nil {

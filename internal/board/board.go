@@ -324,6 +324,42 @@ func ForSession(projectID, sessionID string) (Card, bool, error) {
 	return Card{}, false, nil
 }
 
+// DetachSession clears the session link (and the review-session link) of
+// every card that references the given session, returning the affected card
+// IDs. Called when a session is deleted, so no card keeps pointing at a
+// conversation that no longer exists: the stale View button disappears and
+// the card is startable again (Start creates a fresh session).
+func DetachSession(projectID, sessionID string) ([]string, error) {
+	mu.Lock()
+	defer mu.Unlock()
+	cards, err := load(projectID)
+	if err != nil {
+		return nil, err
+	}
+	var changed []string
+	for i := range cards {
+		hit := false
+		if cards[i].SessionID == sessionID {
+			cards[i].SessionID = ""
+			hit = true
+		}
+		if cards[i].ReviewSessionID == sessionID {
+			cards[i].ReviewSessionID = ""
+			hit = true
+		}
+		if hit {
+			changed = append(changed, cards[i].ID)
+		}
+	}
+	if len(changed) == 0 {
+		return nil, nil
+	}
+	if err := save(projectID, cards); err != nil {
+		return nil, err
+	}
+	return changed, nil
+}
+
 // AddOpts carries the optional fields of a new card: the waiting column to
 // create it in (planning or open, defaulting to open), attachments and the
 // worktree-isolation flag, plus the richer card fields — the agent/model
@@ -391,14 +427,16 @@ func Add(projectID, title string, o AddOpts) (Card, error) {
 // When column is set the card is placed before the card with ID before
 // (end of the column when before is empty or missing from it). Both
 // affected columns are renumbered. Linking a session is only allowed while
-// the card is still waiting (planning or open) and unowned — the same
-// precondition startCard enforces. Moving a card out of a waiting column
-// clears its start schedule (a schedule only makes sense for a waiting
-// card — starting it, by hand or by the scheduler, consumes it). Moving a
-// card from inprogress back to a waiting column stops it: the session link
-// is cleared (the card is waiting and unowned again) and OnStopped fires so
-// the released session's agent is aborted. Moving a card into done fires
-// OnMovedToDone (both after the lock is released).
+// the card is still waiting (planning or open); setting a new sessionID on
+// a waiting card replaces any link it still carries (a previous run that
+// was moved back). Moving a card out of a waiting column clears its start
+// schedule (a schedule only makes sense for a waiting card — starting it,
+// by hand or by the scheduler, consumes it). Moving a card from inprogress
+// back to a waiting column stops it: OnStopped fires so the released
+// session's agent is aborted, but the session link is kept — the user can
+// still view the conversation and unlink it explicitly (a fresh Start
+// replaces the link; deleting the session detaches the card). Moving a
+// card into done fires OnMovedToDone (both after the lock is released).
 func Update(projectID, id string, title *string, column, before, sessionID *string) (Card, error) {
 	card, movedDone, stoppedSession, err := updateLocked(projectID, id, title, column, before, sessionID)
 	if err == nil && stoppedSession != "" && OnStopped != nil {
@@ -431,12 +469,13 @@ func updateLocked(projectID, id string, title *string, column, before, sessionID
 		return Card{}, false, "", ErrNotFound
 	}
 	// linking a session is only meaningful for a card that is still waiting
-	// (planning or open) and not owned by another session — the same
-	// precondition startCard enforces, so the web UI's link dialog cannot
-	// hijack a card that is in progress or done (clearing a sessionID is
-	// always allowed)
+	// (planning or open) — the same precondition startCard enforces, so the
+	// web UI's link dialog cannot hijack a card that is in progress or done
+	// (clearing a sessionID is always allowed). A waiting card may already
+	// carry a link — a previous run that was moved back — and setting a new
+	// sessionID replaces it: Start always means a fresh session.
 	if sessionID != nil && *sessionID != "" {
-		if !IsWaiting(cards[idx].Column) || (cards[idx].SessionID != "" && cards[idx].SessionID != *sessionID) {
+		if !IsWaiting(cards[idx].Column) {
 			return Card{}, false, "", ErrBadSession
 		}
 	}
@@ -459,14 +498,15 @@ func updateLocked(projectID, id string, title *string, column, before, sessionID
 		if IsWaiting(from) && !IsWaiting(to) {
 			cards[idx].StartAt = 0
 		}
-		// returning to a waiting column stops the card: drop the stale
-		// session link so the card is waiting and unowned again (a fresh
-		// Start can link a new session), and let the caller abort the
-		// released agent — from inprogress (the stop flow) or from review
-		// (dragged back)
+		// returning to a waiting column stops the card: the released
+		// session's agent is aborted — from inprogress (the stop flow) or
+		// from review (dragged back). The session link itself is KEPT so the
+		// user can still open the conversation that worked on the card
+		// (View button) and unlink it explicitly; a fresh Start replaces the
+		// link with a new session, and deleting the session detaches the
+		// card (DetachSession).
 		if (from == "inprogress" || from == "review") && IsWaiting(to) && cards[idx].SessionID != "" {
 			stoppedSession = cards[idx].SessionID
-			cards[idx].SessionID = ""
 		}
 		// target column in display order, without the moved card
 		col := inColumn(cards, to)

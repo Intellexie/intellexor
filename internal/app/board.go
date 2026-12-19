@@ -130,7 +130,10 @@ func triggerReadyCards(in *Instance, projectID string) {
 		}
 		started := false
 		for _, c := range cards {
-			if !board.IsWaiting(c.Column) || c.SessionID != "" || len(c.BlockedBy) == 0 || !blockersSatisfied(c, done) {
+			// a waiting card's session link (if any) is historical — the
+			// agent was aborted when the card was moved back — so the card
+			// is startable; startCard replaces the link
+			if !board.IsWaiting(c.Column) || len(c.BlockedBy) == 0 || !blockersSatisfied(c, done) {
 				continue
 			}
 			if _, err := startCard(in, projectID, c.ID); err != nil {
@@ -228,10 +231,12 @@ func StartCard(i *Instance, projectID, cardID string) (string, error) {
 // server-side into the system prompt (boardContext). Returns the new
 // session ID.
 //
-// The card must still be waiting in open with no session: every caller
-// (Start button, board tool, done-link trigger, scheduler) checks that
-// beforehand, and the re-check here closes the race where a card is started
-// twice by two paths at nearly the same time.
+// The card must still be waiting (planning or open); a session link it
+// still carries — a run moved back, or a stale link to a deleted session —
+// is replaced by the fresh one. Every caller (Start button, board tool,
+// done-link trigger, scheduler) checks that beforehand, and the re-check
+// here closes the race where a card is started twice by two paths at
+// nearly the same time.
 func startCard(i *Instance, projectID, cardID string) (string, error) {
 	cards, err := board.Get(projectID)
 	if err != nil {
@@ -247,8 +252,22 @@ func startCard(i *Instance, projectID, cardID string) (string, error) {
 	if card == nil {
 		return "", fmt.Errorf("card not found: %s", cardID)
 	}
-	if !board.IsWaiting(card.Column) || card.SessionID != "" {
+	if !board.IsWaiting(card.Column) {
 		return "", errCardNotOpen
+	}
+	// The card may still carry a session link — a previous run that was
+	// moved back to a waiting column, or a stale link to a session that has
+	// since been deleted. Starting always means a fresh session: abort the
+	// linked one if it still exists (it is usually already stopped by the
+	// move-back) and replace the link with the new session below.
+	if card.SessionID != "" {
+		if old, err := i.Mgr.Find(card.SessionID); err == nil {
+			target := i
+			if w := instanceForDirectory(old.Directory); w != nil {
+				target = w
+			}
+			target.Abort(old.ID)
+		}
 	}
 	// the card picks its agent and model, falling back to the defaults:
 	// agent "" runs the build agent; model "" (or an unparseable value)
