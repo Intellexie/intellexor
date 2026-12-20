@@ -29,9 +29,11 @@ func TestStartCardRoutePromptsFullTask(t *testing.T) {
 	// can be asserted, and answer with a minimal valid SSE completion (the
 	// async title-generation call hits the same server)
 	var gotBody atomic.Value
+	var provCalls atomic.Int64
 	prov := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		gotBody.Store(string(b))
+		provCalls.Add(1)
 		fl, _ := w.(http.Flusher)
 		w.Header().Set("Content-Type", "text/event-stream")
 		final := map[string]any{"choices": []map[string]any{{"delta": map[string]any{}, "finish_reason": "stop"}}}
@@ -139,6 +141,28 @@ func TestStartCardRoutePromptsFullTask(t *testing.T) {
 	code, _ = doReq(t, "POST", ts.URL+"/board/card/9999/start", "")
 	if code != 400 {
 		t.Errorf("unknown card: status %d, want 400", code)
+	}
+
+	// The start route prompts the session in a background goroutine, and
+	// that goroutine spawns an async title generation — both keep writing
+	// to the data dir after the response returns. Wait for the run to
+	// finish (session status back to idle, i.e. runLoop's deferred
+	// SetStatus after all its saves) and for the title call to have been
+	// served (generateTitle's fallback save precedes it, and an empty
+	// completion means no write after it), so t.TempDir's RemoveAll does
+	// not race those writes ("directory not empty").
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, st := doReq(t, "GET", ts.URL+"/session/status", "")
+		// SetStatus deletes the entry on idle, so "no longer running" is
+		// the sessionID being absent from the map
+		var statuses map[string]json.RawMessage
+		idle := json.Unmarshal(st, &statuses) == nil
+		_, busy := statuses[started.SessionID]
+		if idle && !busy && provCalls.Load() >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
