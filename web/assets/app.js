@@ -4228,9 +4228,9 @@ function setBoardCollapsed(id, collapsed) {
 let boardCards = [];
 
 // The unsaved "Add card…" draft (text + attachments) lives here, not in the
-// column's closure: renderBoard() rebuilds the whole board DOM on every
-// board.updated / session-status change, which would otherwise wipe whatever
-// was being typed the moment an agent moves a card or a session goes idle.
+// column's closure: renderBoard() reuses column nodes across updates, but a
+// collapsed/expanded flip rebuilds a column — the draft must survive that
+// (and board updates arriving while something is being typed).
 let kanbanAddDraft = "";
 let kanbanAddFiles = [];
 
@@ -5270,41 +5270,122 @@ function updateBoardSpinners() {
   });
 }
 
+// Content signature of a card: everything boardCardNode renders. `order` is
+// excluded — a pure reordering is handled by moving nodes, not rebuilding
+// them. Kept on the node as data-sig so reconciliation can skip cards whose
+// rendered output cannot have changed.
+function boardCardSig(c) {
+  const { order, ...rest } = c;
+  return JSON.stringify(rest);
+}
+
+// Keyed reconciliation of one column's card list — the same idea as a keyed
+// list diff in Vue/React: reuse every existing card node whose signature is
+// unchanged, rebuild only the ones that actually changed, insert/remove/move
+// the rest. Unchanged nodes are never touched, so focus, text selections and
+// in-flight drags elsewhere in the column survive every update.
+function reconcileBoardColumn(colEl) {
+  const cards = boardCardsIn(colEl.dataset.column);
+  const badge = colEl.querySelector(":scope > .kanban-col-head .kanban-count");
+  if (badge && badge.textContent !== String(cards.length)) badge.textContent = cards.length;
+  const list = colEl.querySelector(":scope > .kanban-cards");
+  if (!list) return;
+  const existing = new Map();
+  for (const n of list.querySelectorAll(":scope > .kanban-card")) existing.set(n.dataset.id, n);
+  let ref = list.firstElementChild; // next original node not yet claimed
+  for (const c of cards) {
+    let node = existing.get(c.id);
+    existing.delete(c.id);
+    if (node && node.classList.contains("dragging")) {
+      // mid-drag: leave the node exactly where the browser put it
+      if (ref === node) ref = ref.nextElementSibling;
+      continue;
+    }
+    if (node && node.dataset.sig !== boardCardSig(c)) {
+      if (ref === node) ref = node.nextElementSibling;
+      node.remove();
+      node = null;
+    }
+    if (!node) {
+      node = boardCardNode(c);
+      node.dataset.sig = boardCardSig(c);
+    }
+    if (ref === node) ref = ref.nextElementSibling;
+    else list.insertBefore(node, ref);
+  }
+  for (const n of existing.values()) n.remove(); // cards that left this column
+}
+
+// Renders the board by reconciling the existing DOM against boardCards. This
+// used to be a full wipe-and-rebuild on every board.updated event — which
+// detached #board-chat (dropping composer focus mid-keystroke) and rebuilt
+// every card on every change. Now column nodes are reused across renders,
+// cards are diffed per column (see reconcileBoardColumn) and only genuinely
+// changed nodes are rebuilt. The orchestrator chat panel is never touched.
 function renderBoard() {
   const board = $("#kanban");
   if (!board) return;
   // don't rebuild over an active title edit — it would destroy the
   // contenteditable node and lose the unsaved text
   if (board.querySelector('.kanban-card-title[contenteditable="true"]')) return;
-  // the orchestrator chat is a board column — keep it across rebuilds
   const chat = $("#board-chat");
-  // was the add-card input focused? the rebuild replaces the node, so focus
-  // (and the caret) must be restored afterwards
-  const prevAdd = board.querySelector(".kanban-add-input");
-  const addFocused = !!prevAdd && document.activeElement === prevAdd;
-  board.innerHTML = "";
-  // collapsed columns live in a vertical rail on the left, stacked below
-  // each other; expanded columns fill the rest of the board
-  const rail = el("div", "kanban-rail");
-  for (const col of BOARD_COLUMNS) {
-    if (boardCollapsed[col.id]) rail.appendChild(buildBoardColumn(col));
+
+  // --- structure: one node per column; collapsed ones live in the rail ---
+  const byCol = {};
+  for (const n of board.querySelectorAll(":scope > .kanban-col, :scope > .kanban-rail > .kanban-col-collapsed")) {
+    byCol[n.dataset.column] = n;
   }
-  if (rail.children.length) board.appendChild(rail);
-  for (const col of BOARD_COLUMNS) {
-    if (!boardCollapsed[col.id]) board.appendChild(buildBoardColumn(col));
+  let rail = board.querySelector(":scope > .kanban-rail");
+  if (rail && !BOARD_COLUMNS.some((c) => boardCollapsed[c.id])) {
+    rail.remove(); // nothing collapsed anymore
+    rail = null;
   }
-  if (chat) board.appendChild(chat);
-  // restore focus into the rebuilt add-card input (the draft text itself is
-  // re-applied by buildBoardColumn from kanbanAddDraft)
-  if (addFocused) {
-    const nextAdd = board.querySelector(".kanban-add-input");
-    if (nextAdd) {
-      nextAdd.focus();
-      const end = nextAdd.value.length;
-      nextAdd.setSelectionRange(end, end);
+  for (const col of BOARD_COLUMNS) {
+    const collapsed = !!boardCollapsed[col.id];
+    let node = byCol[col.id];
+    const nodeIsCollapsed = !!node && node.classList.contains("kanban-col-collapsed");
+    if (!node || nodeIsCollapsed !== collapsed) {
+      // first appearance or a collapsed/expanded flip: build that one column
+      if (node) node.remove();
+      node = buildBoardColumn(col); // builds whichever mode boardCollapsed asks for
+      if (collapsed) {
+        if (!rail) rail = el("div", "kanban-rail");
+        rail.appendChild(node);
+      } else {
+        board.appendChild(node); // exact slot fixed by place() below
+      }
+      byCol[col.id] = node;
+    }
+    if (collapsed) {
+      const count = boardCardsIn(col.id).length;
+      const badge = node.querySelector(".kanban-count");
+      if (badge && badge.textContent !== String(count)) badge.textContent = count;
+    } else {
+      reconcileBoardColumn(node);
     }
   }
+  if (rail && !rail.children.length) {
+    rail.remove(); // the last collapsed column was expanded above
+    rail = null;
+  }
+
+  // --- order: rail first, then expanded columns in BOARD_COLUMNS order,
+  // then the chat panel. Nodes are only moved when actually out of place —
+  // insertBefore detaches and reattaches, which would drop focus inside.
+  let ref = board.firstElementChild;
+  const place = (node) => {
+    if (!node) return;
+    if (ref === node) { ref = ref.nextElementSibling; return; }
+    board.insertBefore(node, ref);
+  };
+  place(rail);
+  for (const col of BOARD_COLUMNS) {
+    if (!boardCollapsed[col.id]) place(byCol[col.id]);
+  }
+  place(chat);
+
   drawLinkLines(); // repaint the border-to-border lines between linked cards
+  updateBoardSpinners(); // re-apply spinners/pulse to any rebuilt card nodes
 }
 
 // Shared drop-target logic for expanded columns and collapsed buttons alike:
