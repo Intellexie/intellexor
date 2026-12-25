@@ -167,11 +167,14 @@ const S = {
   layout: localStorage.getItem("intellexor.layout") || (isNarrow() ? "sidebar" : "tabs"),
   unseen: new Set(),
   errored: new Set(),
-  scrollStick: true,
   streaming: new Map(), // partID -> messageID (parts with live text deltas)
   toolOpen: new Map(), // tool partID -> user's explicit open/closed choice (survives timeline re-renders)
   reasoningOpen: new Map(), // reasoning partID -> user's explicit open/closed choice (survives timeline re-renders)
   tabs: [], // open session tabs, in order (persisted)
+  tileGroup: [], // session ids tiled side-by-side (persisted per workspace)
+  tileSizes: [], // flex weights per tiled pane (persisted per workspace)
+  tabSel: new Set(), // ctrl/cmd+click multi-selection on the tab bar (transient)
+  scrollSticks: {}, // sid -> stick-to-bottom (replaces the single scrollStick)
   alarms: {}, // sessionID -> earliest pending wake-up triggerAt (unix seconds) — drives the ⏰ indicator and its hover title
   sidebarOpen: true, // resolved from localStorage/viewport by initSidebar()
   boardPanelOpen: false, // cards side panel (rail toggle), resolved by initBoardPanel()
@@ -574,11 +577,11 @@ function handleEvent(ev) {
       // (title, sort position, archived state) or the session is new
       const sidebarSig = (s) => [s.title, s.time && s.time.updated, s.time && s.time.archived].join("|");
       if (!prev || sidebarSig(prev) !== sidebarSig(info)) renderSidebar();
-      if (info.id === S.current) {
+      if (isViewed(info.id)) {
         updateHeaderSession(info);
         // the compacting flag drives the timeline's "Compacting" indicator
         if (wasCompacting !== !!(info.time && info.time.compacting)) {
-          updateThinkingIndicator();
+          updateThinkingIndicator(info.id);
           updateComposerChrome();
         }
         if (wasReverted !== !!info.revert) {
@@ -586,12 +589,12 @@ function handleEvent(ev) {
           // from the local store before the reload hides it.
           if (info.revert && info.revert.messageID) {
             const text = userMessageText(msgStore(info.id), info.revert.messageID);
-            if (text) setComposerText(text);
+            if (text) setComposerText(text, info.id);
           }
           // a revert (button or /undo //redo) is an explicit user action —
           // always land on the newest visible message
-          S.scrollStick = true;
-          loadMessages(info.id).then(() => renderTimeline()).catch(() => {});
+          setScrollStick(info.id, true);
+          loadMessages(info.id).then(() => renderTimeline(info.id)).catch(() => {});
         }
       }
       break;
@@ -599,12 +602,15 @@ function handleEvent(ev) {
     case "session.deleted":
       S.tabs = S.tabs.filter((id) => id !== p.sessionID);
       saveTabs();
+      S.tabSel.delete(p.sessionID);
+      removeFromTileGroup(p.sessionID);
       S.sessions = S.sessions.filter((s) => s.id !== p.sessionID);
       S.msgs.delete(p.sessionID);
       delete S.statuses[p.sessionID];
       renderSidebar();
       updateTab();
       if (p.sessionID === S.current) navigate("");
+      else if (tileActive()) renderMain(); // a tiled pane vanished
       // the board chat's session was archived — fall back to a fresh one
       if (p.sessionID === boardChatSessionId()) {
         setBoardChatSessionId("");
@@ -618,9 +624,9 @@ function handleEvent(ev) {
       get("/session/status").then((st) => {
         S.statuses = st || {};
         renderSidebar();
-        updateHeaderStatus(S.sessions.find((s) => s.id === S.current));
-        renderComposer();
-        renderTimeline();
+        for (const sid of viewedSessions()) updateHeaderStatus(S.sessions.find((s) => s.id === sid));
+        for (const sid of viewedSessions()) renderComposerRegion(sid);
+        for (const sid of viewedSessions()) renderTimeline(sid);
         renderBoard();
         renderBoardChat(); // the orchestrator chat's busy state may have changed
         updateTab();
@@ -640,14 +646,13 @@ function handleEvent(ev) {
         S.errored.delete(p.sessionID); // fresh activity clears a stale error flag
       }
       updateSidebarRow(p.sessionID);
-      if (p.sessionID === S.current) updateHeaderStatus(S.sessions.find((s) => s.id === p.sessionID));
+      updateHeaderStatus(S.sessions.find((s) => s.id === p.sessionID));
       updateComposerChrome();
-      // the timeline itself only changes for the current session (thinking
+      // the timeline itself only changes for a viewed session (thinking
       // indicator) or a task child (row spinner) — both patched in place
-      if (p.sessionID === S.current) {
-        updateThinkingIndicator();
-      } else if (taskChildOfCurrent(p.sessionID)) {
-        updateTaskRows($("#timeline-inner"), S.current, p.sessionID);
+      for (const vsid of viewedSessions()) {
+        if (vsid === p.sessionID) updateThinkingIndicator(vsid);
+        else if (taskChildOf(vsid, p.sessionID)) updateTaskRows(tlInner(vsid), vsid, p.sessionID);
       }
       updateBoardSpinners(); // in-progress cards show a spinner while their session is busy
       updateBoardPanelSpinners();
@@ -671,15 +676,17 @@ function handleEvent(ev) {
       deltaPaintedLen.clear();
       deltaPaintedLenBoard.clear();
       updateSidebarRow(p.sessionID);
-      if (p.sessionID === S.current) updateHeaderStatus(S.sessions.find((s) => s.id === p.sessionID));
+      updateHeaderStatus(S.sessions.find((s) => s.id === p.sessionID));
       updateComposerChrome();
-      if (p.sessionID === S.current) {
+      if (isViewed(p.sessionID)) {
         // one full rebuild per run end is fine: it moves the agent · model
         // label into the completed message's last tool row and stops the
         // live dots — things part-level patches don't cover
-        renderTimeline();
-      } else if (taskChildOfCurrent(p.sessionID)) {
-        updateTaskRows($("#timeline-inner"), S.current, p.sessionID);
+        renderTimeline(p.sessionID);
+      } else {
+        for (const vsid of viewedSessions()) {
+          if (taskChildOf(vsid, p.sessionID)) updateTaskRows(tlInner(vsid), vsid, p.sessionID);
+        }
       }
       updateBoardSpinners(); // clear the spinner on the card this session was working on
       updateBoardPanelSpinners();
@@ -703,7 +710,7 @@ function handleEvent(ev) {
     case "session.error": {
       if (p.sessionID) S.errored.add(p.sessionID);
       updateSidebarRow(p.sessionID); // error dot on the row
-      if (p.sessionID === S.current) updateHeaderStatus(S.sessions.find((s) => s.id === p.sessionID));
+      updateHeaderStatus(S.sessions.find((s) => s.id === p.sessionID));
       updateBoardSpinners();
       updateBoardPanelSpinners();
       updateTab();
@@ -722,9 +729,9 @@ function handleEvent(ev) {
       trimWindow(store);
       // the header's Import link is only offered while the session is empty —
       // the first message must retire it without waiting for session.updated
-      if (p.sessionID === S.current && store.order.length === 1) renderHeader();
-      if (info.role === "assistant" && info.error && p.sessionID === S.current) {
-        renderTimeline();
+      if (isViewed(p.sessionID) && store.order.length === 1) renderHeader(p.sessionID);
+      if (info.role === "assistant" && info.error && isViewed(p.sessionID)) {
+        renderTimeline(p.sessionID);
       }
       if (info.role === "assistant" && info.error && p.sessionID === boardChatSessionId()) {
         renderBoardChat();
@@ -751,22 +758,23 @@ function handleEvent(ev) {
         deltaPaintedLenBoard.delete(part.id);
       }
       trimWindow(store); // a new part can push the window over the cap
-      if (p.sessionID === S.current) {
-        if (!patchPartIn($("#timeline-inner"), part, store.info[part.messageID])) {
+      if (isViewed(p.sessionID)) {
+        const inner = tlInner(p.sessionID);
+        if (!patchPartIn(inner, part, store.info[part.messageID])) {
           // brand-new part: append to the tail message's block when possible
           // instead of rebuilding the whole timeline
-          if (!appendPartIn($("#timeline-inner"), part, store)) {
-            renderTimeline();
+          if (!appendPartIn(inner, part, store)) {
+            renderTimeline(p.sessionID);
           } else {
             // the part may have retired the Thinking row (tail block now
             // has visible content)
-            updateThinkingIndicator();
-            const tl = $("#timeline");
-            if (tl && S.scrollStick) tl.scrollTop = tl.scrollHeight;
+            updateThinkingIndicator(p.sessionID);
+            const tl = tlEl(p.sessionID);
+            if (tl && scrollStick(p.sessionID)) tl.scrollTop = tl.scrollHeight;
           }
         } else {
-          const tl = $("#timeline");
-          if (tl && S.scrollStick) tl.scrollTop = tl.scrollHeight;
+          const tl = tlEl(p.sessionID);
+          if (tl && scrollStick(p.sessionID)) tl.scrollTop = tl.scrollHeight;
         }
       }
       if (p.sessionID === boardChatSessionId()) {
@@ -809,7 +817,7 @@ function handleEvent(ev) {
       }
       if (p.field === "text" || p.field === "reasoning") {
         part.text = (part.text || "") + (p.delta || "");
-        if (p.sessionID === S.current || p.sessionID === boardChatSessionId()) {
+        if (isViewed(p.sessionID) || p.sessionID === boardChatSessionId()) {
           S.streaming.set(p.partID, p.messageID);
           scheduleDeltaRender();
         }
@@ -821,10 +829,10 @@ function handleEvent(ev) {
       store.order = store.order.filter((id) => id !== p.messageID);
       delete store.info[p.messageID];
       delete store.parts[p.messageID];
-      if (p.sessionID === S.current) {
-        renderTimeline();
+      if (isViewed(p.sessionID)) {
+        renderTimeline(p.sessionID);
         // an emptied session offers Import again
-        if (!store.order.length) renderHeader();
+        if (!store.order.length) renderHeader(p.sessionID);
       }
       if (p.sessionID === boardChatSessionId()) renderBoardChat();
       break;
@@ -833,12 +841,12 @@ function handleEvent(ev) {
       S.permissions = S.permissions.filter((r) => r.id !== p.id);
       S.permissions.push(p);
       updateSidebarRow(p.sessionID); // permission dot
-      if (isDockSession(p.sessionID)) renderComposerRegion();
+      for (const sid of viewedSessions()) if (isDockSession(p.sessionID, sid)) renderComposerRegion(sid);
       break;
     case "permission.replied":
       S.permissions = S.permissions.filter((r) => r.id !== p.requestID);
       updateSidebarRow(p.sessionID);
-      if (isDockSession(p.sessionID)) renderComposerRegion();
+      for (const sid of viewedSessions()) if (isDockSession(p.sessionID, sid)) renderComposerRegion(sid);
       break;
     case "question.asked": {
       S.questions.push(p);
@@ -847,7 +855,7 @@ function handleEvent(ev) {
       updateBoardSpinners(); // pulsating card
       updateBoardPanelSpinners();
       updateTab();
-      if (isDockSession(p.sessionID)) renderComposerRegion();
+      for (const sid of viewedSessions()) if (isDockSession(p.sessionID, sid)) renderComposerRegion(sid);
       // the agent is blocked and needs the user — chime (same unlock rules
       // as the completion chime; blocked plays are silent no-ops)
       Notify.play();
@@ -861,12 +869,12 @@ function handleEvent(ev) {
       updateBoardSpinners();
       updateBoardPanelSpinners();
       updateTab();
-      if (isDockSession(p.sessionID)) renderComposerRegion();
+      for (const sid of viewedSessions()) if (isDockSession(p.sessionID, sid)) renderComposerRegion(sid);
       break;
     }
     case "todo.updated":
       S.todos[p.sessionID] = p.todos;
-      if (isDockSession(p.sessionID)) renderComposerRegion();
+      for (const sid of viewedSessions()) if (isDockSession(p.sessionID, sid)) renderComposerRegion(sid);
       break;
     case "board.updated":
       // another client (or tab) changed the board — always reload so card
@@ -896,8 +904,9 @@ function handleEvent(ev) {
   }
 }
 
-function isDockSession(sessionID) {
-  return sessionID === S.current || (S.current && S.children[S.current] && S.children[S.current].includes(sessionID));
+function isDockSession(sessionID, sid) {
+  sid = sid == null ? S.current : sid;
+  return sessionID === sid || (sid && S.children[sid] && S.children[sid].includes(sessionID));
 }
 
 // A session is "ongoing" while it has a non-idle status (busy/retry). Statuses
@@ -1083,53 +1092,61 @@ function appendPartIn(container, part, store) {
 
 // Update only the parts with live deltas; falls back to a full timeline
 // render when a streaming part has no DOM node yet (bubble not created).
+// Covers every viewed session (all tiles in tiled mode).
 function renderStreamingText() {
-  const inner = $("#timeline-inner");
-  if (!inner || !S.current) return;
-  const store = msgStore(S.current);
-  let needFull = false;
-  for (const [pid, mid] of S.streaming) {
-    // parts of other timelines (e.g. the board chat's session) stream too —
-    // they are not this store's business and must not trigger a rebuild here
-    if (!store.info[mid]) continue;
-    const part = store.parts[mid] && store.parts[mid][pid];
-    if (!part) { needFull = true; continue; }
-    // nothing grew since the last paint — the node already shows this text
-    if (deltaPaintedLen.get(pid) === (part.text || "").length) continue;
-    const node = inner.querySelector(`[data-part="${cssId(pid)}"]`);
-    if (!node) {
-      // first delta for a part whose bubble doesn't exist yet — append it to
-      // the tail message's block instead of rebuilding the whole timeline
-      if (appendPartIn(inner, part, store)) {
-        deltaPaintedLen.set(pid, (part.text || "").length);
-        updateThinkingIndicator(); // the new content may retire the Thinking row
+  for (const sid of viewedSessions()) {
+    const inner = tlInner(sid);
+    if (!inner) continue;
+    const store = msgStore(sid);
+    let needFull = false;
+    let painted = false;
+    for (const [pid, mid] of S.streaming) {
+      // parts of other timelines (e.g. the board chat's session) stream too —
+      // they are not this store's business and must not trigger a rebuild here
+      if (!store.info[mid]) continue;
+      const part = store.parts[mid] && store.parts[mid][pid];
+      if (!part) { needFull = true; continue; }
+      // nothing grew since the last paint — the node already shows this text
+      if (deltaPaintedLen.get(pid) === (part.text || "").length) continue;
+      const node = inner.querySelector(`[data-part="${cssId(pid)}"]`);
+      if (!node) {
+        // first delta for a part whose bubble doesn't exist yet — append it to
+        // the tail message's block instead of rebuilding the whole timeline
+        if (appendPartIn(inner, part, store)) {
+          deltaPaintedLen.set(pid, (part.text || "").length);
+          painted = true;
+          updateThinkingIndicator(sid); // the new content may retire the Thinking row
+          continue;
+        }
+        needFull = true;
         continue;
       }
-      needFull = true;
-      continue;
-    }
-    node.innerHTML = renderMarkdown(part.text || "");
-    deltaPaintedLen.set(pid, (part.text || "").length);
-    // collapsed reasoning header: keep the character count in sync with the stream
-    if (part.type === "reasoning") {
-      const c = inner.querySelector(`[data-rcount="${cssId(pid)}"]`);
-      if (c) {
-        c.textContent = `[${fmtNum((part.text || "").length)}]`;
-        c.title = `${(part.text || "").length} characters of reasoning`;
+      node.innerHTML = renderMarkdown(part.text || "");
+      deltaPaintedLen.set(pid, (part.text || "").length);
+      painted = true;
+      // collapsed reasoning header: keep the character count in sync with the stream
+      if (part.type === "reasoning") {
+        const c = inner.querySelector(`[data-rcount="${cssId(pid)}"]`);
+        if (c) {
+          c.textContent = `[${fmtNum((part.text || "").length)}]`;
+          c.title = `${(part.text || "").length} characters of reasoning`;
+        }
       }
     }
-  }
-  if (needFull) {
-    renderTimeline();
-    // the rebuild painted every streaming part at its current length
-    for (const [pid, mid] of S.streaming) {
-      const part = store.parts[mid] && store.parts[mid][pid];
-      if (part) deltaPaintedLen.set(pid, (part.text || "").length);
+    if (needFull) {
+      renderTimeline(sid);
+      // the rebuild painted every streaming part at its current length
+      for (const [pid, mid] of S.streaming) {
+        const part = store.parts[mid] && store.parts[mid][pid];
+        if (part) deltaPaintedLen.set(pid, (part.text || "").length);
+      }
+      continue;
     }
-    return;
+    if (painted) {
+      const tl = tlEl(sid);
+      if (tl && scrollStick(sid)) tl.scrollTop = tl.scrollHeight;
+    }
   }
-  const tl = $("#timeline");
-  if (tl && S.scrollStick) tl.scrollTop = tl.scrollHeight;
 }
 
 function cssId(id) {
@@ -1173,10 +1190,106 @@ function loadTabs() {
   // drop tabs whose sessions no longer exist (deleted/archived) or are
   // subagents; pending (not-yet-created) tabs always survive
   S.tabs = S.tabs.filter((id) => isPendingTab(id) || S.sessions.some((s) => s.id === id && !s.parentID));
+  loadTileGroup();
 }
 
 function saveTabs() {
   wsSet("tabs", JSON.stringify(S.tabs));
+}
+
+/* ---------- tiled sessions ---------- */
+
+// A tile group is a set of session tabs shown side-by-side (each with its own
+// timeline and composer). Persisted per workspace like the tabs themselves;
+// ctrl/cmd+click tabs then right-click → "Tile" to create one, right-click a
+// tiled tab → "Untile" to dissolve it. Clicking any tab of the group opens
+// the whole tiled view; clicking an untiled tab opens that session alone.
+function loadTileGroup() {
+  try { S.tileGroup = JSON.parse(wsGet("tileGroup") || "[]"); } catch { S.tileGroup = []; }
+  if (!Array.isArray(S.tileGroup)) S.tileGroup = [];
+  // drop entries whose sessions no longer exist (deleted/archived/subagent)
+  S.tileGroup = S.tileGroup.filter((id) => !isPendingTab(id) && S.sessions.some((s) => s.id === id && !s.parentID));
+  try { S.tileSizes = JSON.parse(wsGet("tileSizes") || "[]"); } catch { S.tileSizes = []; }
+  if (!Array.isArray(S.tileSizes)) S.tileSizes = [];
+}
+
+function saveTileGroup() {
+  wsSet("tileGroup", JSON.stringify(S.tileGroup));
+}
+
+function saveTileSizes(w) {
+  S.tileSizes = w;
+  wsSet("tileSizes", JSON.stringify(w));
+}
+
+// True when the current route shows the tiled layout (the open session is
+// part of a group of two or more).
+function tileActive() {
+  return S.view === "sessions" && S.current && !isPendingTab(S.current) &&
+    S.tileGroup.includes(S.current) && S.tileGroup.length >= 2;
+}
+
+// Sessions whose timelines are currently in the DOM: the whole tile group in
+// tiled mode, else just the current session.
+function viewedSessions() {
+  if (tileActive()) return S.tileGroup.slice();
+  return S.current && !isPendingTab(S.current) ? [S.current] : [];
+}
+
+function isViewed(sid) {
+  return viewedSessions().indexOf(sid) >= 0;
+}
+
+// Remove a session from the tile group (tab closed, session deleted,
+// untiled); a group that drops below two dissolves entirely.
+function removeFromTileGroup(sid) {
+  if (!S.tileGroup.includes(sid)) return;
+  S.tileGroup = S.tileGroup.filter((id) => id !== sid);
+  if (S.tileGroup.length < 2) S.tileGroup = [];
+  saveTileGroup();
+}
+
+// Stick-to-bottom is tracked per session so tiled timelines scroll
+// independently.
+function scrollStick(sid) {
+  sid = sid == null ? S.current : sid;
+  return sid == null ? true : (S.scrollSticks[sid] !== undefined ? S.scrollSticks[sid] : true);
+}
+
+function setScrollStick(sid, v) {
+  if (sid == null) return;
+  S.scrollSticks[sid] = v;
+}
+
+/* ---------- per-session DOM lookups ---------- */
+
+// Timelines, composer regions and headers carry data-sid so several can live
+// in the DOM at once (tiled view). These helpers resolve them for a session,
+// defaulting to the current one.
+function attrSel(attr, val) {
+  return "[data-" + attr + '="' + (window.CSS && CSS.escape ? CSS.escape(String(val == null ? "" : val)) : String(val == null ? "" : val).replace(/"/g, '\\"')) + '"]';
+}
+
+function tlEl(sid) {
+  return document.querySelector(".timeline" + attrSel("sid", sid == null ? S.current : sid));
+}
+
+function tlInner(sid) {
+  const tl = tlEl(sid);
+  return tl ? tl.querySelector(":scope > .timeline-inner") : null;
+}
+
+function composerRegion(sid) {
+  return document.querySelector(".composer-region" + attrSel("sid", sid == null ? S.current : sid));
+}
+
+function composerTa(sid) {
+  const r = composerRegion(sid);
+  return r ? r.querySelector("textarea") : null;
+}
+
+function headerEl(sid) {
+  return document.querySelector("header.chat-header" + attrSel("sid", sid == null ? S.current : sid));
 }
 
 function openTab(sid) {
@@ -1254,8 +1367,9 @@ function createPendingSession(id) {
 // real session here: an in-flight tab creation is reused when possible,
 // otherwise the session is created now. The tab is promoted in place
 // (position kept) and drafts move across with it.
-async function ensureSessionId() {
-  const pendingId = S.current;
+async function ensureSessionId(sid) {
+  sid = sid == null ? S.current : sid;
+  const pendingId = sid;
   if (pendingId && !isPendingTab(pendingId)) return pendingId; // already real
   if (pendingId) {
     const inflight = pendingCreates.get(pendingId);
@@ -1304,11 +1418,16 @@ function closeTab(sid) {
   if (idx < 0) return;
   S.tabs.splice(idx, 1);
   saveTabs();
+  S.tabSel.delete(sid);
+  const tiled = S.tileGroup.includes(sid) || tileActive();
+  removeFromTileGroup(sid); // dissolves the group when fewer than two remain
   if (S.current === sid) {
     const next = S.tabs[Math.min(idx, S.tabs.length - 1)];
     navigate(next ? "/" + next : "");
+  } else {
+    renderTabs();
+    if (tiled) renderMain(); // the pane set changed
   }
-  renderTabs();
 }
 
 // Close every open session tab except the given one. If the current view was
@@ -1319,8 +1438,38 @@ function closeAllTabsBut(sid) {
   const switchTo = S.current !== sid;
   S.tabs = [sid];
   saveTabs();
+  S.tabSel.clear();
+  // every closed tab leaves the tile group; a group that shrinks below two
+  // dissolves (removeFromTileGroup on the survivor handles that)
+  for (const id of S.tileGroup.slice()) if (id !== sid) removeFromTileGroup(id);
   if (switchTo) navigate("/" + sid);
-  else renderTabs();
+  else { renderTabs(); renderMain(); }
+}
+
+// Tile the ctrl/cmd-selected tabs: the group is stored in tab order and the
+// view switches to the tiled layout (the clicked tab if it is in the group,
+// else the first selected one).
+function tileSelectedTabs() {
+  const ids = S.tabs.filter((id) => S.tabSel.has(id) &&
+    !isPendingTab(id) && S.sessions.some((s) => s.id === id && !s.parentID));
+  S.tabSel.clear();
+  if (ids.length < 2) { renderTabs(); return; }
+  S.tileGroup = ids;
+  saveTileGroup();
+  S.tileSizes = []; // reset pane weights for the new group
+  saveTileSizes(S.tileSizes);
+  const target = ids.includes(S.current) ? S.current : ids[0];
+  if (location.hash === "#/" + target) route(); // same route: re-render explicitly
+  else navigate("/" + target);
+}
+
+// Remove a session from the tile group. A group that drops below two
+// dissolves entirely (removeFromTileGroup) and the view falls back to the
+// plain single-session layout.
+function untileSession(sid) {
+  removeFromTileGroup(sid);
+  if (location.hash === "#/" + sid) route();
+  else navigate("/" + sid);
 }
 
 function buildTabBar() {
@@ -1479,11 +1628,17 @@ function renderTabs() {
     const s = S.sessions.find((x) => x.id === sid);
     if (!s && !isPendingTab(sid)) continue;
     const pending = !s;
-    const tab = el("div", "tab" + (sid === S.current ? " active" : ""));
+    const tiled = !pending && S.tileGroup.includes(sid);
+    const tab = el("div", "tab" + (sid === S.current ? " active" : "") + (S.tabSel.has(sid) ? " sel" : ""));
     const title = pending ? "New session" : (s.title || "New session");
     tab.title = pending
       ? "New session — click to switch, middle-click to close"
-      : title + " — click to switch, right-click to rename or close others, middle-click to close";
+      : title + " — click to switch, ctrl+click to multi-select for tiling, right-click for actions, middle-click to close";
+    if (tiled) {
+      const badge = el("span", "tile-badge", "▦");
+      badge.title = "Tiled — click any tab of the group to open the tiled view";
+      tab.appendChild(badge);
+    }
     if (!pending) {
       const st = S.statuses[sid];
       if (sessionWaiting(sid)) {
@@ -1515,15 +1670,39 @@ function renderTabs() {
       closeTab(sid);
     };
     tab.appendChild(close);
-    tab.onclick = () => navigate("/" + sid);
+    tab.onclick = (e) => {
+      if (e.ctrlKey || e.metaKey) {
+        // multi-select for tiling: toggle the tab in the selection set
+        if (S.tabSel.has(sid)) S.tabSel.delete(sid);
+        else S.tabSel.add(sid);
+        renderTabs();
+        return;
+      }
+      S.tabSel.clear();
+      // a tiled tab opens the whole tiled view (route() re-renders the group
+      // whenever the target session is part of it)
+      navigate("/" + sid);
+    };
     tab.onauxclick = (e) => { if (e.button === 1) closeTab(sid); };
     tab.onmousedown = (e) => { if (e.button === 1) e.preventDefault(); };
     if (!pending) tab.oncontextmenu = (e) => {
       e.preventDefault();
-      openContextMenu(e.clientX, e.clientY, [
+      const items = [];
+      if (S.tabSel.size >= 2) {
+        items.push({
+          label: "Tile " + S.tabSel.size + " sessions",
+          icon: ICONS.board,
+          action: tileSelectedTabs,
+        });
+      }
+      if (S.tileGroup.includes(sid)) {
+        items.push({ label: "Untile", icon: ICONS.close, action: () => untileSession(sid) });
+      }
+      items.push(
         { label: "Rename", icon: ICONS.edit, action: () => openRenamePopover(e.clientX, e.clientY, s) },
         { label: "Close all but this one", icon: ICONS.close, action: () => closeAllTabsBut(sid) },
-      ]);
+      );
+      openContextMenu(e.clientX, e.clientY, items);
     };
     bar.appendChild(tab);
   }
@@ -2136,7 +2315,7 @@ async function loadAlarms() {
     }
   }
   renderSidebar(); // re-renders the tabs too
-  renderHeader();
+  for (const sid of viewedSessions()) renderHeader(sid);
 }
 
 // Hover title for a session's ⏰ indicator: when the wake-up fires, in the
@@ -2863,16 +3042,17 @@ async function loadMessages(sid) {
 const HISTORY_PAGE = MESSAGE_WINDOW;
 
 function maybeLoadOlder(tl) {
-  if (!S.current || tl.scrollTop > 40) return;
-  loadOlderMessages(S.current);
+  const sid = tl.dataset.sid;
+  if (!sid || tl.scrollTop > 40) return;
+  loadOlderMessages(sid);
 }
 
 async function loadOlderMessages(sid) {
   const store = msgStore(sid);
   if (store.historyDone || store.loadingOlder || !store.order.length) return;
-  if (sid !== S.current) return;
+  if (!isViewed(sid)) return;
   store.loadingOlder = true;
-  const tl = $("#timeline");
+  const tl = tlEl(sid);
   const oldH = tl ? tl.scrollHeight : 0;
   let indicator = null;
   if (tl) {
@@ -2901,7 +3081,7 @@ async function loadOlderMessages(sid) {
     }
     store.windowCap = (store.windowCap || MESSAGE_WINDOW) + HISTORY_PAGE;
     const stillTop = tl && tl.scrollTop < 40;
-    await renderTimeline();
+    await renderTimeline(sid);
     // re-anchor: keep the previously-topmost message in view instead of
     // letting the prepended page push the content down (or, if the user
     // scrolled away meanwhile, keep their offset stable relative to content)
@@ -2923,9 +3103,11 @@ async function loadOlderMessages(sid) {
 function renderMain() {
   const main = $("#main");
   // full rebuild — carry composer focus/caret across (navigation happens
-  // right after a send, and typing must survive it)
+  // right after a send, and typing must survive it). In tiled mode several
+  // composers exist, so the region is identified by its session id.
   const oldTa = document.activeElement && document.activeElement.tagName === "TEXTAREA"
-    && document.activeElement.closest("#composer-region") ? document.activeElement : null;
+    && document.activeElement.closest(".composer-region") ? document.activeElement : null;
+  const oldSid = oldTa && oldTa.closest(".composer-region").dataset.sid;
   let selS = 0, selE = 0;
   if (oldTa) { try { selS = oldTa.selectionStart; selE = oldTa.selectionEnd; } catch {} }
   main.innerHTML = "";
@@ -2956,11 +3138,15 @@ function renderMain() {
   }
   if (!S.current || isPendingTab(S.current)) {
     renderNewSessionView(main);
+  } else if (tileActive()) {
+    renderTiledView(main);
   } else {
     renderSessionView(main);
   }
   if (oldTa) {
-    const ta = $("#composer-region textarea");
+    // fall back to the current session's composer when the old one is gone
+    // (e.g. a pending tab was promoted to a real session mid-send)
+    const ta = composerTa(oldSid) || composerTa();
     if (ta) {
       ta.focus();
       try { ta.setSelectionRange(selS, selE); } catch {}
@@ -2978,28 +3164,96 @@ function renderNewSessionView(main) {
   inner.appendChild(el("div", "new-hint", "Ask anything, / for commands, @ for context…"));
   const region = el("div", "composer-region");
   region.id = "composer-region";
+  region.dataset.sid = S.current || "";
   region.style.marginTop = "32px";
   inner.appendChild(region);
-  buildComposerRegion(region);
+  buildComposerRegion(region, S.current || "");
   main.appendChild(view);
 }
 
-function renderSessionView(main) {
-  const sess = sessionInfo(S.current);
+function renderSessionView(main, sid) {
+  sid = sid || S.current;
+  const sess = sessionInfo(sid);
   if (sess && sess.parentID) {
     renderSubagentView(main, sess);
     return;
   }
-  const wrap = el("div");
-  wrap.style.cssText = "flex:1;display:flex;flex-direction:column;min-height:0;";
+  main.appendChild(buildHeader(sess, sid));
+  main.appendChild(buildTimeline(sid));
+  main.appendChild(buildComposerRegionRoot(sid));
+  renderTimeline(sid);
+}
 
-  // header
-  const header = el("header", "chat-header");
-  header.id = "chat-header";
-  main.appendChild(buildHeader(sess));
-  main.appendChild(buildTimeline());
-  main.appendChild(buildComposerRegionRoot());
-  renderTimeline();
+// Tiled layout: one fully interactive pane (header + timeline + composer)
+// per session of the group, separated by draggable splitters. Pane widths
+// are flex weights persisted per workspace; double-click a splitter to
+// redistribute evenly.
+function renderTiledView(main) {
+  const ids = S.tileGroup.filter((id) => S.tabs.includes(id));
+  const wrap = el("div", "tile-container");
+  ids.forEach((sid, i) => {
+    if (i > 0) wrap.appendChild(buildTileSplitter(wrap, i - 1));
+    const pane = el("section", "tile-pane");
+    pane.dataset.sid = sid;
+    const w = S.tileSizes[i];
+    if (typeof w === "number" && w > 0) pane.style.flexGrow = String(w);
+    const sess = S.sessions.find((s) => s.id === sid);
+    pane.appendChild(buildHeader(sess, sid));
+    pane.appendChild(buildTimeline(sid));
+    pane.appendChild(buildComposerRegionRoot(sid));
+    wrap.appendChild(pane);
+  });
+  main.appendChild(wrap);
+  for (const sid of ids) renderTimeline(sid);
+}
+
+function tileWeights(panes) {
+  return panes.map((p) => {
+    const w = parseFloat(p.style.flexGrow);
+    return isFinite(w) && w > 0 ? w : 1;
+  });
+}
+
+function buildTileSplitter(container, idx) {
+  const sp = el("div", "tile-splitter");
+  sp.appendChild(el("div", "tile-splitter-grip"));
+  sp.title = "Drag to resize — double-click to reset";
+  sp.ondblclick = () => {
+    const panes = [...container.querySelectorAll(".tile-pane")];
+    panes.forEach((p) => { p.style.flexGrow = "1"; });
+    saveTileSizes(panes.map(() => 1));
+  };
+  sp.onmousedown = (e) => {
+    e.preventDefault();
+    const panes = [...container.querySelectorAll(".tile-pane")];
+    const left = panes[idx], right = panes[idx + 1];
+    if (!left || !right) return;
+    const startX = e.clientX;
+    const lw = left.getBoundingClientRect().width;
+    const rw = right.getBoundingClientRect().width;
+    const total = lw + rw;
+    if (total <= 0) return;
+    const MIN = 180;
+    const move = (ev) => {
+      const nlw = Math.max(MIN, Math.min(total - MIN, lw + (ev.clientX - startX)));
+      const weights = tileWeights(panes);
+      const share = weights[idx] + weights[idx + 1];
+      weights[idx] = share * (nlw / total);
+      weights[idx + 1] = share * (1 - nlw / total);
+      panes.forEach((p, i) => { p.style.flexGrow = String(weights[i]); });
+      return weights;
+    };
+    const up = (ev) => {
+      document.removeEventListener("mousemove", move);
+      document.removeEventListener("mouseup", up);
+      document.body.classList.remove("tile-resizing");
+      saveTileSizes(tileWeights(panes));
+    };
+    document.body.classList.add("tile-resizing");
+    document.addEventListener("mousemove", move);
+    document.addEventListener("mouseup", up);
+  };
+  return sp;
 }
 
 function renderSubagentView(main, sess) {
@@ -3011,17 +3265,16 @@ function renderSubagentView(main, sess) {
   header.appendChild(el("div", "spacer"));
   header.appendChild(el("span", "title", esc((sess.title || "Subagent").replace(/\s+\(@[^)]+ subagent\)$/, ""))));
   main.appendChild(header);
-  main.appendChild(buildTimeline());
-  renderTimeline();
+  main.appendChild(buildTimeline(sess.id));
+  renderTimeline(sess.id);
 }
 
-function buildHeader(sess) {
-  const main = $("#main");
-  let header = $("#chat-header");
-  if (!header) {
-    header = el("header", "chat-header");
-    header.id = "chat-header";
-  }
+function buildHeader(sess, sid) {
+  sid = sid || (sess && sess.id) || S.current;
+  // reuse the existing header for this session when there is one (in-place
+  // refresh, e.g. from loadSession); else create it fresh
+  const header = headerEl(sid) || el("header", "chat-header");
+  header.dataset.sid = sid;
   header.innerHTML = "";
   if (sess) {
     const t = el("div", "title", esc(sess.title || "New session"));
@@ -3171,11 +3424,13 @@ function importSessionFile() {
   input.click();
 }
 
-// rebuild the header of the current session in place
-function renderHeader() {
-  const sess = S.sessions.find((s) => s.id === S.current);
-  if (!sess || !$("#chat-header")) return;
-  buildHeader(sess);
+// rebuild the header of the given session in place (defaults to the current
+// one)
+function renderHeader(sid) {
+  sid = sid || S.current;
+  const sess = S.sessions.find((s) => s.id === sid);
+  if (!sess || !headerEl(sid)) return;
+  buildHeader(sess, sid);
 }
 
 // Targeted header refresh for session.updated — the server publishes it once
@@ -3184,8 +3439,9 @@ function renderHeader() {
 // clock, action links (Import appears/retires) and the context circle.
 // Falls back to a full buildHeader when the header isn't built yet.
 function updateHeaderSession(sess) {
-  const header = $("#chat-header");
-  if (!header || !sess || !header.querySelector(".spacer")) { renderHeader(); return; }
+  if (!sess) return;
+  const header = headerEl(sess.id);
+  if (!header || !header.querySelector(".spacer")) { renderHeader(sess.id); return; }
   const t = header.querySelector(".title");
   if (t && t.contentEditable !== "true") {
     const want = sess.title || "New session";
@@ -3228,7 +3484,7 @@ function buildHeaderStatus(sess) {
 // session.error fire per lifecycle change; a full buildHeader would churn
 // the row). No-op when the header isn't built or the layout keeps it hidden.
 function updateHeaderStatus(sess) {
-  const header = $("#chat-header");
+  const header = sess ? headerEl(sess.id) : null;
   if (!header) return;
   const old = header.querySelector(".header-status");
   const fresh = sidebarFirst() ? buildHeaderStatus(sess) : null;
@@ -3338,21 +3594,20 @@ function fmtNum(n) {
 
 /* ---------- timeline ---------- */
 
-function buildTimeline() {
+function buildTimeline(sid) {
+  sid = sid == null ? S.current : sid;
   const tl = el("div", "timeline");
-  tl.id = "timeline";
+  tl.dataset.sid = sid == null ? "" : sid;
   const inner = el("div", "timeline-inner");
-  inner.id = "timeline-inner";
   tl.appendChild(inner);
   // floating "to bottom" button. It is a DOM child of the scroller but
   // .timeline is not positioned, so its containing block is #main
   // (position:relative) — it stays pinned above the composer instead of
   // scrolling away with the messages.
   const jb = el("button", "jump-latest", ICONS.down);
-  jb.id = "jump-latest";
   jb.title = "Jump to latest message";
   jb.onclick = () => {
-    S.scrollStick = true;
+    setScrollStick(tl.dataset.sid, true);
     tl.scrollTop = tl.scrollHeight;
   };
   tl.appendChild(jb);
@@ -3367,15 +3622,18 @@ function buildTimeline() {
 // is arriving out of view; hide again near the bottom
 function updateJumpButton(tl) {
   const nearBottom = tl.scrollHeight - tl.scrollTop - tl.clientHeight < 60;
-  S.scrollStick = nearBottom;
-  const jb = $("#jump-latest");
+  setScrollStick(tl.dataset.sid, nearBottom);
+  const jb = tl.querySelector(".jump-latest");
   if (jb) jb.classList.toggle("show", !nearBottom && tl.scrollHeight > tl.clientHeight + 200);
 }
 
-function buildComposerRegionRoot() {
+function buildComposerRegionRoot(sid) {
+  sid = sid == null ? S.current : sid;
   const region = el("div", "composer-region");
-  region.id = "composer-region";
-  buildComposerRegion(region);
+  region.dataset.sid = sid == null ? "" : sid;
+  // mic.js patches the current session's region by id — keep it unique
+  if (sid === S.current) region.id = "composer-region";
+  buildComposerRegion(region, sid);
   return region;
 }
 
@@ -3452,21 +3710,22 @@ function restoreSelection(container, saved) {
   for (const r of ranges) sel.addRange(r);
 }
 
-async function renderTimeline() {
-  const inner = $("#timeline-inner");
-  if (!inner || !S.current) return;
-  const store = msgStore(S.current);
-  const tl = $("#timeline");
-  const wasStick = S.scrollStick;
-  // Anchor for non-stick rebuilds: wiping the DOM collapses #timeline-inner,
-  // the browser clamps scrollTop to 0, and the user is dumped at the top.
-  // Remember the offset and put it back after the rebuild.
+async function renderTimeline(sid) {
+  sid = sid == null ? S.current : sid;
+  const inner = tlInner(sid);
+  if (!inner || !sid) return;
+  const store = msgStore(sid);
+  const tl = tlEl(sid);
+  const wasStick = scrollStick(sid);
+  // Anchor for non-stick rebuilds: wiping the DOM collapses the timeline
+  // inner, the browser clamps scrollTop to 0, and the user is dumped at the
+  // top. Remember the offset and put it back after the rebuild.
   const prevTop = tl ? tl.scrollTop : 0;
   // Same for the selection: wiping destroys it, so re-anchor it afterwards.
   const savedSel = captureSelection(inner);
   inner.innerHTML = "";
 
-  const sess = S.sessions.find((s) => s.id === S.current);
+  const sess = S.sessions.find((s) => s.id === sid);
   let turnFiles = [];
 
   if (sess && sess.revert) {
@@ -3476,11 +3735,11 @@ async function renderTimeline() {
     restore.title = "Bring back the reverted messages and re-apply the file changes";
     restore.onclick = async () => {
       try {
-        await post(`/session/${S.current}/unrevert`);
-        await loadMessages(S.current);
-        await refreshSession(S.current);
-        S.scrollStick = true; // restoring is explicit — land on the latest
-        renderTimeline();
+        await post(`/session/${sid}/unrevert`);
+        await loadMessages(sid);
+        await refreshSession(sid);
+        setScrollStick(sid, true); // restoring is explicit — land on the latest
+        renderTimeline(sid);
         toast("Messages restored");
       } catch (e) {
         toast(e.message || String(e), true);
@@ -3501,11 +3760,11 @@ async function renderTimeline() {
     const parts = Object.values(store.parts[mid] || {}).sort((a, b) => (a.id < b.id ? -1 : 1));
     if (!info) continue;
     if (info.role === "user") {
-      const userNode = renderUserMessage(info, parts);
+      const userNode = renderUserMessage(info, parts, sid);
       if (userNode) inner.appendChild(userNode);
       turnFiles = [];
     } else {
-      inner.appendChild(renderAssistantMessage(info, parts));
+      inner.appendChild(renderAssistantMessage(info, parts, sid));
     }
   }
   // thinking indicator — the agent · model label lives inside the bar
@@ -3514,8 +3773,8 @@ async function renderTimeline() {
   // status; auto compaction sets time.compacting inside the busy run) the
   // row is labelled "Compacting" instead of "Thinking" — opencode shows the
   // same distinction in its status line.
-  const st = S.statuses[S.current];
-  const curInfo = S.sessions.find((s) => s.id === S.current);
+  const st = S.statuses[sid];
+  const curInfo = S.sessions.find((s) => s.id === sid);
   const compacting = !!st && (st.type === "compact" ||
     (st.type === "busy" && curInfo && curInfo.time && !!curInfo.time.compacting));
   const think = buildThinkingBlock(st, {
@@ -3597,20 +3856,22 @@ function updateThinkingIndicatorFor(inner, sid, opts = {}) {
   if (!fresh) return;
   inner.appendChild(fresh);
   const tl = inner.parentElement;
-  const stick = opts.stick ? opts.stick(tl) : S.scrollStick;
+  const stick = opts.stick ? opts.stick(tl) : scrollStick(sid);
   if (tl && stick) tl.scrollTop = tl.scrollHeight;
 }
 
-// Main-timeline wrapper: recompute the visibility/label opts for S.current.
-function updateThinkingIndicator() {
-  const inner = $("#timeline-inner");
-  if (!inner || !S.current) return;
-  const store = msgStore(S.current);
-  const st = S.statuses[S.current];
-  const curInfo = S.sessions.find((s) => s.id === S.current);
+// Main-timeline wrapper: recompute the visibility/label opts for a viewed
+// session (defaults to the current one).
+function updateThinkingIndicator(sid) {
+  sid = sid == null ? S.current : sid;
+  const inner = tlInner(sid);
+  if (!inner || !sid) return;
+  const store = msgStore(sid);
+  const st = S.statuses[sid];
+  const curInfo = S.sessions.find((s) => s.id === sid);
   const compacting = !!st && (st.type === "compact" ||
     (st.type === "busy" && curInfo && curInfo.time && !!curInfo.time.compacting));
-  updateThinkingIndicatorFor(inner, S.current, {
+  updateThinkingIndicatorFor(inner, sid, {
     compacting,
     hidden: !!st && st.type === "busy" && !compacting && lastBlockHasText(store),
     runMeta: thinkMeta(currentRunLabel(store)),
@@ -3693,10 +3954,10 @@ function renderUserMessage(info, parts, sid) {
       await refreshSession(target);
       // reverting is an explicit user action — always land on the newest
       // visible message, even if the user was scrolled up
-      if (target === S.current) { S.scrollStick = true; renderTimeline(); }
+      if (isViewed(target)) { setScrollStick(target, true); renderTimeline(target); }
       else renderBoardChat(true);
       if (text) {
-        if (target === S.current) setComposerText(text);
+        if (isViewed(target)) setComposerText(text, target);
         else if (target === boardChatSessionId()) setBoardChatText(text);
       }
       toast("Reverted — message returned to the chat box, file changes restored");
@@ -6745,7 +7006,8 @@ function promptHistoryNav(ta, dir) {
   }
   const text = historyIndex === -1 ? historyStash : promptHistory[historyIndex];
   ta.value = text;
-  setComposerDraft(text);
+  const region = ta.closest(".composer-region");
+  setComposerDraft(text, region ? region.dataset.sid : undefined);
   autosize(ta);
   if (text.startsWith("!")) ta.classList.add("shell-mode");
   else ta.classList.remove("shell-mode");
@@ -6756,30 +7018,30 @@ function promptHistoryNav(ta, dir) {
   else ta.setSelectionRange(text.length, text.length);
 }
 
-function draftKey() {
-  return S.current || "";
+function draftKey(sid) {
+  return (sid == null ? S.current : sid) || "";
 }
 
-function composerDraft() {
-  return composerDrafts.get(draftKey()) || "";
+function composerDraft(sid) {
+  return composerDrafts.get(draftKey(sid)) || "";
 }
 
-function setComposerDraft(text) {
-  composerDrafts.set(draftKey(), text);
+function setComposerDraft(text, sid) {
+  composerDrafts.set(draftKey(sid), text);
 }
 
-function currentAttachments() {
-  let list = composerFiles.get(draftKey());
-  if (!list) composerFiles.set(draftKey(), (list = []));
+function currentAttachments(sid) {
+  let list = composerFiles.get(draftKey(sid));
+  if (!list) composerFiles.set(draftKey(sid), (list = []));
   return list;
 }
 
 // Put text back into the chat box (used when reverting a message so the user
 // can edit and resend it).
-function setComposerText(text) {
-  setComposerDraft(text);
+function setComposerText(text, sid) {
+  setComposerDraft(text, sid);
   resetPromptHistoryNav();
-  const ta = $("#composer-region textarea");
+  const ta = composerTa(sid);
   if (ta) {
     ta.value = text;
     autosize(ta);
@@ -6797,15 +7059,9 @@ function userMessageText(store, messageID) {
   return parts.filter((p) => p.type === "text" && !p.synthetic).map((p) => p.text || "").join("\n");
 }
 
-function buildComposerRegion(region) {
-  region.innerHTML = "";
-  const inner = el("div", "composer-inner");
-  region.appendChild(inner);
-  renderComposerRegion(region);
-}
-
-function renderComposerRegion() {
-  const region = $("#composer-region");
+function renderComposerRegion(sid) {
+  sid = sid == null ? S.current : sid;
+  const region = composerRegion(sid);
   if (!region) return;
   // The rebuild wipes the DOM — carry focus, caret, and an open slash menu
   // across it. Status events, docks, and the mic's periodic dock updates all
@@ -6818,9 +7074,9 @@ function renderComposerRegion() {
   const activeId = inRegion && active.id ? active.id : "";
   const menuOpen = !!cmdMenu.el;
   region.innerHTML = "";
-  buildComposerRegion(region);
+  buildComposerRegion(region, sid);
   if (!inRegion) return;
-  const ta = $("#composer-region textarea");
+  const ta = region.querySelector("textarea");
   if (wasText && ta) {
     ta.focus();
     try { ta.setSelectionRange(selS, selE); } catch {}
@@ -6831,20 +7087,20 @@ function renderComposerRegion() {
   }
 }
 
+// Re-render every visible composer (all tiles in tiled mode).
 function renderComposer() {
-  const region = $("#composer-region");
-  if (!region) return;
-  renderComposerRegion();
+  for (const sid of viewedSessions()) renderComposerRegion(sid);
 }
 
-function buildComposerRegion(region) {
+function buildComposerRegion(region, sid) {
+  sid = sid == null ? S.current : sid;
   closeCmdMenu();
   const inner = region.firstElementChild || region.appendChild(el("div", "composer-inner"));
 
   // docks (permission > question > todos)
-  const perms = S.permissions.filter((r) => isDockSession(r.sessionID));
-  const qs = S.questions.filter((q) => isDockSession(q.sessionID));
-  const todos = S.todos[S.current || ""];
+  const perms = S.permissions.filter((r) => isDockSession(r.sessionID, sid));
+  const qs = S.questions.filter((q) => isDockSession(q.sessionID, sid));
+  const todos = S.todos[sid || ""];
 
   for (const r of perms) inner.appendChild(buildPermissionDock(r));
   for (const q of qs) inner.appendChild(buildQuestionDock(q));
@@ -6860,9 +7116,9 @@ function buildComposerRegion(region) {
   const ta = el("textarea");
   ta.placeholder = "Ask anything, / for commands, @ for context…";
   ta.rows = 1;
-  ta.value = composerDraft();
+  ta.value = composerDraft(sid);
   ta.oninput = () => {
-    setComposerDraft(ta.value);
+    setComposerDraft(ta.value, sid);
     resetPromptHistoryNav();
     autosize(ta);
     if (ta.value.startsWith("!")) ta.classList.add("shell-mode");
@@ -6904,11 +7160,11 @@ function buildComposerRegion(region) {
     }
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
-      doSend();
+      doSend(sid);
     }
-    if (e.key === "Escape" && isBusy()) {
+    if (e.key === "Escape" && isBusy(sid)) {
       e.preventDefault();
-      abort();
+      abort(sid);
     }
   };
   // paste images/files straight into the composer (screenshots, copied files)
@@ -6916,13 +7172,12 @@ function buildComposerRegion(region) {
     const files = e.clipboardData && e.clipboardData.files;
     if (!files || !files.length) return; // plain text paste: default behaviour
     e.preventDefault();
-    onFilesPicked([...files]);
+    onFilesPicked([...files], sid);
   };
   comp.appendChild(ta);
 
   const attachRow = el("div", "attach-row");
-  attachRow.id = "attach-row";
-  renderAttachChips(attachRow);
+  renderAttachChips(attachRow, sid);
   ta.after(attachRow);
 
   const actions = el("div", "c-actions");
@@ -6932,7 +7187,7 @@ function buildComposerRegion(region) {
   fileInput.type = "file";
   fileInput.multiple = true;
   fileInput.style.display = "none";
-  fileInput.onchange = () => onFilesPicked(fileInput.files);
+  fileInput.onchange = () => onFilesPicked(fileInput.files, sid);
   attachBtn.onclick = () => fileInput.click();
   actions.appendChild(attachBtn);
   actions.appendChild(fileInput);
@@ -6960,24 +7215,22 @@ function buildComposerRegion(region) {
   sp.style.flex = "1";
   actions.appendChild(sp);
 
-  const busy = isBusy();
+  const busy = isBusy(sid);
   if (window.IntellexorMic) {
     const micBtn = el("button", "c-btn mic-btn" + (IntellexorMic.state() === "recording" ? " recording" : ""), ICONS.mic);
-    micBtn.id = "mic-btn";
     micBtn.title = "Dictate (speech to text, runs locally)";
     micBtn.onclick = () => IntellexorMic.toggle();
     actions.appendChild(micBtn);
   }
-  const send = el("button", "c-btn " + (busy ? "stop" : "send"), busy ? ICONS.stop : ICONS.up);
-  send.id = "send-btn";
+  const send = el("button", "c-btn send-btn " + (busy ? "stop" : "send"), busy ? ICONS.stop : ICONS.up);
   send.title = busy ? "Stop" : "Send";
-  send.onclick = () => (busy ? abort() : doSend());
+  send.onclick = () => (busy ? abort(sid) : doSend(sid));
   actions.appendChild(send);
   comp.appendChild(actions);
 
   inner.appendChild(comp);
 
-  setTimeout(() => { autosize(ta); if (!S.current || isPendingTab(S.current)) ta.focus(); }, 0);
+  setTimeout(() => { autosize(ta); if (!sid || isPendingTab(sid)) ta.focus(); }, 0);
 }
 
 function autosize(ta) {
@@ -6985,93 +7238,102 @@ function autosize(ta) {
   ta.style.height = Math.min(240, ta.scrollHeight + 2) + "px";
 }
 
-function isBusy() {
-  return !!(S.current && S.statuses[S.current]);
+function isBusy(sid) {
+  sid = sid == null ? S.current : sid;
+  return !!(sid && S.statuses[sid]);
 }
 
-// Send/stop button follows the busy state without a composer rebuild —
+// Send/stop buttons follow the busy state without a composer rebuild —
 // the rebuild would wipe focus, caret, slash menu and the mic dock.
-// The board chat has the same pattern in updateBoardChatChrome.
+// Every visible composer (all tiles in tiled mode) is updated per its own
+// session's busy state.
 function updateComposerChrome() {
-  const send = $("#send-btn");
-  if (!send) return;
-  const busy = isBusy();
-  send.className = "c-btn " + (busy ? "stop" : "send");
-  send.innerHTML = busy ? ICONS.stop : ICONS.up;
-  send.title = busy ? "Stop" : "Send";
-  send.onclick = () => (busy ? abort() : doSend());
+  for (const region of document.querySelectorAll(".composer-region[data-sid]")) {
+    const sid = region.dataset.sid;
+    const send = region.querySelector(".send-btn");
+    if (!send) continue;
+    const busy = isBusy(sid);
+    send.className = "c-btn send-btn " + (busy ? "stop" : "send");
+    send.innerHTML = busy ? ICONS.stop : ICONS.up;
+    send.title = busy ? "Stop" : "Send";
+    send.onclick = () => (busy ? abort(sid) : doSend(sid));
+  }
 }
 
-async function abort() {
-  if (!S.current) return;
+async function abort(sid) {
+  sid = sid == null ? S.current : sid;
+  if (!sid) return;
   soundSuppressedUntil = Date.now() + 10000; // the user stopped it — no chime
-  await post(`/session/${S.current}/abort`).catch(() => {});
+  await post(`/session/${sid}/abort`).catch(() => {});
   setTimeout(() => {
-    if (isBusy()) toast("Abort requested — waiting for the running tool to exit…");
+    if (isBusy(sid)) toast("Abort requested — waiting for the running tool to exit…");
   }, 1500);
 }
 
-function isShell() {
-  return composerDraft().startsWith("!");
+function isShell(sid) {
+  return composerDraft(sid).startsWith("!");
 }
 
-async function doSend() {
-  const text = composerDraft().trim();
-  const isCmd = isShell();
-  if (!text && !currentAttachments().length) return;
-  setComposerDraft("");
+async function doSend(sid) {
+  sid = sid == null ? S.current : sid;
+  const text = composerDraft(sid).trim();
+  const isCmd = isShell(sid);
+  if (!text && !currentAttachments(sid).length) return;
+  setComposerDraft("", sid);
   const parts = [];
   if (text) parts.push({ type: "text", text });
-  const atts = currentAttachments().slice(); // kept so a failed send can restore them
+  const atts = currentAttachments(sid).slice(); // kept so a failed send can restore them
   for (const a of atts) parts.push(a);
-  composerFiles.delete(draftKey());
+  composerFiles.delete(draftKey(sid));
   // The composer is no longer rebuilt on session.status (that rebuild wiped
   // focus, caret and the slash menu) — so nothing else syncs the DOM with the
   // now-empty draft. Clear the box and chips in place.
-  const box = $("#composer-region textarea");
+  const region = composerRegion(sid);
+  const box = region ? region.querySelector("textarea") : null;
   if (box) {
     box.value = "";
     autosize(box);
     box.classList.remove("shell-mode");
   }
-  const chips = $("#attach-row");
-  if (chips) renderAttachChips(chips);
+  const chips = region ? region.querySelector(".attach-row") : null;
+  if (chips) renderAttachChips(chips, sid);
   // sending is explicit — the user message (arriving via SSE) and everything
   // after it must be visible, even if the user was scrolled up
-  S.scrollStick = true;
 
   try {
-    let sid = await ensureSessionId();
-    await loadMessages(sid).catch(() => {});
+    const target = await ensureSessionId(sid);
+    if (sid !== target) sid = target; // pending tab promoted — drafts moved across
+    setScrollStick(target, true);
+    await loadMessages(target).catch(() => {});
     const slash = !isCmd && text.startsWith("/") ? cmdQuery(text) : null;
     const known = slash && (S.commands || []).some((c) => c.name === slash.name);
     if (isCmd) {
-      await post(`/session/${sid}/shell`, { agent: S.agent, command: text.slice(1) });
+      await post(`/session/${target}/shell`, { agent: S.agent, command: text.slice(1) });
     } else if (known) {
-      await post(`/session/${sid}/command`, { command: slash.name, arguments: slash.args, agent: S.agent });
+      await post(`/session/${target}/command`, { command: slash.name, arguments: slash.args, agent: S.agent });
     } else {
-      await post(`/session/${sid}/prompt_async`, {
+      await post(`/session/${target}/prompt_async`, {
         agent: S.agent,
         model: S.model ? { providerID: S.model.providerID, modelID: S.model.modelID } : undefined,
         variant: S.effort || undefined,
         parts,
       });
     }
-    await refreshSession(sid);
+    await refreshSession(target);
     renderSidebar();
     pushPromptHistory(text);
     resetPromptHistoryNav();
-    const ta = $("#composer-region textarea");
+    const ta = composerTa(sid);
     if (ta) { ta.focus(); ta.selectionStart = ta.selectionEnd = 0; }
   } catch (e) {
     toast(e.message || String(e), true);
     // Nothing was sent — give the prompt (and attachments) back instead of
     // making the user retype it. Only if the box is still empty: the user may
     // have started typing something else while the request was in flight.
-    if (!composerDraft()) {
-      setComposerDraft(text);
-      if (atts.length && !currentAttachments().length) composerFiles.set(draftKey(), atts);
-      const box = $("#composer-region textarea");
+    if (!composerDraft(sid)) {
+      setComposerDraft(text, sid);
+      if (atts.length && !currentAttachments(sid).length) composerFiles.set(draftKey(sid), atts);
+      const box = composerTa(sid);
       if (box && !box.value) {
         box.value = text;
         autosize(box);
@@ -7081,8 +7343,8 @@ async function doSend() {
         box.selectionStart = box.selectionEnd = box.value.length;
       }
       if (atts.length) {
-        const chips = $("#attach-row");
-        if (chips) renderAttachChips(chips);
+        const chips = region ? region.querySelector(".attach-row") : null;
+        if (chips) renderAttachChips(chips, sid);
       }
     }
   }
@@ -7114,11 +7376,12 @@ async function filesToAttachments(files) {
   return out;
 }
 
-async function onFilesPicked(files) {
+async function onFilesPicked(files, sid) {
+  sid = sid == null ? S.current : sid;
   const atts = await filesToAttachments(files);
-  currentAttachments().push(...atts);
-  renderComposerRegion();
-  const ta = $("#composer-region textarea");
+  currentAttachments(sid).push(...atts);
+  renderComposerRegion(sid);
+  const ta = composerTa(sid);
   if (ta) ta.focus();
 }
 
@@ -7137,10 +7400,10 @@ function renderAttachChipsInto(row, list, onRemove) {
   }
 }
 
-function renderAttachChips(row) {
-  renderAttachChipsInto(row, currentAttachments(), (a) => {
-    composerFiles.set(draftKey(), currentAttachments().filter((t) => t !== a));
-    renderComposerRegion();
+function renderAttachChips(row, sid) {
+  renderAttachChipsInto(row, currentAttachments(sid), (a) => {
+    composerFiles.set(draftKey(sid), currentAttachments(sid).filter((t) => t !== a));
+    renderComposerRegion(sid);
   });
 }
 
@@ -7184,7 +7447,7 @@ async function loadAgents() {
 function setAgent(a) {
   S.agent = a;
   saveCurrentPicks();
-  renderComposerRegion();
+  renderComposer(); // agent picks are global — refresh every visible composer
 }
 
 function cycleAgent(dir) {
@@ -7258,7 +7521,7 @@ function buildModelButton() {
     openModelPicker(btn, S.model, (sel) => {
       S.model = sel;
       saveCurrentPicks();
-      renderComposerRegion();
+      renderComposer();
       refreshCtxCircle();
     });
   };
@@ -7353,7 +7616,7 @@ function buildEffortButton() {
         S.effort = val;
         saveCurrentPicks();
         closePopovers();
-        renderComposerRegion();
+        renderComposer();
       };
       pop.appendChild(item);
     }
@@ -7381,7 +7644,7 @@ function buildMobileMoreButton(cm) {
           S.effort = val;
           saveCurrentPicks();
           closePopovers();
-          renderComposerRegion();
+          renderComposer();
         };
         pop.appendChild(item);
       }
@@ -7686,49 +7949,54 @@ function moveCmdSel(d) {
 
 function pickCmd(ta, c) {
   closeCmdMenu();
+  // the command belongs to the composer that opened the menu — in tiled mode
+  // that is not necessarily the current session
+  const region = ta.closest(".composer-region");
+  const sid = region ? region.dataset.sid : null;
   if (c.ui) {
-    setComposerDraft("");
+    setComposerDraft("", sid);
     ta.value = "";
     autosize(ta);
-    runUICommand(c.name);
+    runUICommand(c.name, sid);
     return;
   }
   const takesArgs = /\$ARGUMENTS|\$1\b/.test(c.template || "");
   if (takesArgs) {
-    setComposerDraft("/" + c.name + " ");
-    ta.value = composerDraft();
+    setComposerDraft("/" + c.name + " ", sid);
+    ta.value = composerDraft(sid);
     ta.focus();
     ta.selectionStart = ta.selectionEnd = ta.value.length;
     autosize(ta);
   } else {
-    setComposerDraft("");
+    setComposerDraft("", sid);
     ta.value = "";
     autosize(ta);
-    runCommand(c.name, "");
+    runCommand(c.name, "", sid);
   }
 }
 
-async function runCommand(name, args) {
+async function runCommand(name, args, sid) {
   try {
-    const sid = await ensureSessionId();
-    await post(`/session/${sid}/command`, { command: name, arguments: args, agent: S.agent });
-    await refreshSession(sid);
+    const target = await ensureSessionId(sid == null ? S.current : sid);
+    await post(`/session/${target}/command`, { command: name, arguments: args, agent: S.agent });
+    await refreshSession(target);
     renderSidebar();
-    const ta = $("#composer-region textarea");
+    const ta = composerTa(target);
     if (ta) ta.focus();
   } catch (e) {
     toast(e.message || String(e), true);
   }
 }
 
-async function runUICommand(name) {
+async function runUICommand(name, sid) {
   if (name === "new") { newSessionTab(); return; }
   if (name === "models") {
-    const anchor = $("#composer-region .c-select") || $("#composer-region");
+    const region = composerRegion(sid);
+    const anchor = (region && region.querySelector(".c-select")) || region;
     if (anchor) openModelPicker(anchor, S.model, (sel) => {
       S.model = sel;
       saveCurrentPicks();
-      renderComposerRegion();
+      renderComposerRegion(sid);
       refreshCtxCircle();
     });
     return;
@@ -7841,7 +8109,7 @@ function openRenamePopover(x, y, sess) {
         const cur = S.sessions.find((s) => s.id === sess.id);
         if (cur) cur.title = v;
         renderSidebar();
-        if (sess.id === S.current) renderHeader();
+        if (isViewed(sess.id)) renderHeader(sess.id);
       })
       .catch((err) => toast("Rename failed: " + (err && err.message ? err.message : err), true));
   };
@@ -8950,7 +9218,7 @@ async function refreshProviders() {
   // parallel): rebuild the composer row so the model button and the effort
   // selector (which needs the resolved model) reflect the catalog. No-op
   // when the composer isn't on screen yet — route() renders it afterwards.
-  renderComposerRegion();
+  renderComposer();
 }
 
 /* ---------- routing / boot ---------- */
@@ -8996,7 +9264,8 @@ async function route() {
   renderMain();
   updateTab();
   if (S.current && !isPendingTab(S.current)) {
-    loadSession(S.current);
+    // tiled view: every pane needs its own messages loaded
+    for (const sid of viewedSessions()) loadSession(sid);
   }
 }
 
@@ -9005,8 +9274,8 @@ async function loadSession(sid) {
     await loadMessages(sid);
     const todos = await get(`/session/${sid}/todo`).catch(() => null);
     if (todos) S.todos[sid] = todos;
-    renderTimeline();
-    buildHeader(S.sessions.find((s) => s.id === sid));
+    renderTimeline(sid);
+    buildHeader(S.sessions.find((s) => s.id === sid), sid);
     S.unseen.delete(sid);
     renderSidebar();
   } catch (e) {
@@ -9079,6 +9348,8 @@ async function boot() {
 
   if (window.IntellexorMic) {
     IntellexorMic.init({
+      // dictation targets the current session's composer (the one carrying
+      // the #composer-region id); in tiled mode the other tiles keep theirs
       onUpdate: () => renderComposerRegion(),
       onText: (text) => {
         const cur = composerDraft();
@@ -9131,8 +9402,8 @@ async function boot() {
         renderSidebar();
         renderMain();
       }
-      renderComposerRegion();
-      renderHeader();
+      renderComposer();
+      for (const sid of viewedSessions()) renderHeader(sid);
     }
   });
   const name = (S.dir || "Project").split("/").filter(Boolean).pop() || "P";

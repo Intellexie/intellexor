@@ -283,6 +283,19 @@ body.bg-live .brand-mark img { position:relative; z-index:1; }
 .tab-new { display:flex; align-items:center; gap:4px; justify-content:center; height:24px; flex:0 0 auto; padding:0 8px; border-radius:var(--radius-md); color:var(--text-muted); }
 .tab-new:hover { background:var(--surface-hover); color:var(--text-base); }
 .tab-new-label { font-size:11.5px; white-space:nowrap; }
+/* ctrl/cmd+click multi-selection (for tiling) + tiled-group badge */
+.tab.sel { background:var(--surface-active); color:var(--text-base); box-shadow:inset 0 0 0 1px var(--accent); }
+.tab .tile-badge { flex:0 0 auto; font-size:10px; line-height:1; color:var(--accent); opacity:.9; }
+
+/* tiled sessions: side-by-side panes with draggable splitters */
+.tile-container { flex:1; display:flex; min-width:0; min-height:0; }
+.tile-pane { flex:1 1 0; display:flex; flex-direction:column; min-width:0; min-height:0; overflow:hidden; }
+.tile-pane .timeline-inner { padding:0 12px; }
+.tile-pane .composer-region { padding:0 12px 12px; }
+.tile-splitter { flex:0 0 7px; cursor:col-resize; display:flex; align-items:center; justify-content:center; background:transparent; }
+.tile-splitter:hover .tile-splitter-grip, body.tile-resizing .tile-splitter-grip { background:var(--accent); }
+.tile-splitter-grip { width:3px; height:36px; border-radius:2px; background:var(--layer-3); transition:background .15s; }
+body.tile-resizing { cursor:col-resize; user-select:none; }
 
 /* header */
 .chat-header { position:sticky; top:0; z-index:5; height:48px; flex:0 0 48px; display:flex; align-items:center; gap:8px; padding:0 16px; background:var(--glass); -webkit-backdrop-filter:blur(14px); backdrop-filter:blur(14px); }
