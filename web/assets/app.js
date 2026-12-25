@@ -174,6 +174,7 @@ const S = {
   tileGroup: [], // session ids tiled side-by-side (persisted per workspace)
   tileSizes: [], // flex weights per tiled pane (persisted per workspace)
   tabSel: new Set(), // ctrl/cmd+click multi-selection on the tab bar (transient)
+  activeTile: null, // tile the user last clicked/activated in (drives tab highlight + pane border)
   scrollSticks: {}, // sid -> stick-to-bottom (replaces the single scrollStick)
   alarms: {}, // sessionID -> earliest pending wake-up triggerAt (unix seconds) — drives the ⏰ indicator and its hover title
   sidebarOpen: true, // resolved from localStorage/viewport by initSidebar()
@@ -1229,6 +1230,24 @@ function tileActive() {
     S.tileGroup.includes(S.current) && S.tileGroup.length >= 2;
 }
 
+// The session whose tile/tab is highlighted as active: the tile the user
+// last clicked into, falling back to the routed session.
+function activeTileSid() {
+  if (tileActive() && S.activeTile && S.tileGroup.includes(S.activeTile)) return S.activeTile;
+  return S.current;
+}
+
+// Mark a tile as activated: its tab highlights and its pane gets the accent
+// border. Cheap no-op when nothing changed.
+function setTileActive(sid) {
+  if (S.activeTile === sid) return;
+  S.activeTile = sid;
+  renderTabs();
+  for (const pane of document.querySelectorAll(".tile-pane")) {
+    pane.classList.toggle("active", pane.dataset.sid === sid);
+  }
+}
+
 // Sessions whose timelines are currently in the DOM: the whole tile group in
 // tiled mode, else just the current session.
 function viewedSessions() {
@@ -1629,7 +1648,9 @@ function renderTabs() {
     if (!s && !isPendingTab(sid)) continue;
     const pending = !s;
     const tiled = !pending && S.tileGroup.includes(sid);
-    const tab = el("div", "tab" + (sid === S.current ? " active" : "") + (S.tabSel.has(sid) ? " sel" : ""));
+    // in tiled view the "active" tab follows the tile the user last clicked
+    // into, not the routed session
+    const tab = el("div", "tab" + (sid === activeTileSid() ? " active" : "") + (S.tabSel.has(sid) ? " sel" : ""));
     const title = pending ? "New session" : (s.title || "New session");
     tab.title = pending
       ? "New session — click to switch, middle-click to close"
@@ -3190,11 +3211,18 @@ function renderSessionView(main, sid) {
 // redistribute evenly.
 function renderTiledView(main) {
   const ids = S.tileGroup.filter((id) => S.tabs.includes(id));
+  // the routed session starts as the active tile; clicking into a pane
+  // moves the highlight (and its tab's active state) to that tile
+  if (!S.tileGroup.includes(S.activeTile)) S.activeTile = S.current;
   const wrap = el("div", "tile-container");
   ids.forEach((sid, i) => {
     if (i > 0) wrap.appendChild(buildTileSplitter(wrap, i - 1));
-    const pane = el("section", "tile-pane");
+    const pane = el("section", "tile-pane" + (sid === S.activeTile ? " active" : ""));
     pane.dataset.sid = sid;
+    // any pointerdown inside the pane (timeline, composer, docks) activates
+    // it; focusin covers keyboard navigation into the pane
+    pane.addEventListener("pointerdown", () => setTileActive(sid), true);
+    pane.addEventListener("focusin", () => setTileActive(sid), true);
     const w = S.tileSizes[i];
     if (typeof w === "number" && w > 0) pane.style.flexGrow = String(w);
     const sess = S.sessions.find((s) => s.id === sid);
@@ -9239,6 +9267,9 @@ async function route() {
   } else {
     S.view = "sessions";
     S.current = id || null;
+    // navigating to a session (tab click) activates its tile; clicking
+    // inside a pane re-points S.activeTile without a route change
+    S.activeTile = S.current;
     // agent/model/effort picks follow the tab: load this tab's own selection
     // (or the workspace defaults when it has none) before anything renders
     applyTabPicks();
