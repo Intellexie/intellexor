@@ -313,7 +313,20 @@ func providersHandler(s *Server) http.HandlerFunc {
 				defaults[id] = ids[0]
 			}
 		}
-		writeJSON(w, 200, map[string]any{"all": all, "default": defaults, "connected": connectedIDs})
+		var lastSelected any
+		if p, m, v, ok := app.LastSelectedModel(); ok {
+			lastSelected = map[string]any{"providerID": p, "modelID": m, "variant": v}
+		}
+		writeJSON(w, 200, map[string]any{
+			"all":       all,
+			"default":   defaults,
+			"connected": connectedIDs,
+			// the globally last-selected model (provider/model/thinking
+			// level) — clients use it as the composer default so a fresh
+			// session continues on what the user last picked instead of an
+			// arbitrary provider default. Absent until the first pick.
+			"last": lastSelected,
+		})
 	}
 }
 

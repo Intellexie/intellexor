@@ -36,6 +36,11 @@ type processor struct {
 
 	ruleset []session.PermissionRule
 	model   provider.Model
+
+	// costOverride, when set, replaces the per-token usageCost computation in
+	// finishStep — the claude CLI backend reports the run's cost estimate
+	// directly (result.total_cost_usd).
+	costOverride *float64
 }
 
 func newProcessor(i *Instance, s *session.Session, m *session.AssistantMessage) *processor {
@@ -411,6 +416,9 @@ func (p *processor) finishStep(ev provider.StreamEvent) {
 	var total float64 = usage.Input + usage.Output + usage.Reasoning + usage.CacheRead + usage.CacheWrite
 	tokens.Total = &total
 	cost := usageCost(model, *usage)
+	if p.costOverride != nil {
+		cost = *p.costOverride
+	}
 
 	reason := ev.Finish
 	if reason == "" {

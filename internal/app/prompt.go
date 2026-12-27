@@ -71,11 +71,24 @@ func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInp
 	agent, agentErr := i.Agent(agentName)
 
 	providerID, modelID := resolveModelSel(in.Model, s.Model)
-	if providerID == "" && agent.Model != "" {
-		// the agent's own model override (config `agent.X.model`) wins over
-		// the config default but not over an explicit selection
+	// the agent's own model override (config `agent.X.model`) wins over
+	// everything but an explicit selection; "auto" means "no override" —
+	// fall through to the global last-selected model
+	if providerID == "" && agent.Model != "" && !strings.EqualFold(strings.TrimSpace(agent.Model), "auto") {
 		if p, mo, ok := strings.Cut(agent.Model, "/"); ok {
 			providerID, modelID = p, mo
+		}
+	}
+	// global last-selected model: what the user last picked in any composer,
+	// across sessions, cards, cron runs and subagents — preferred over the
+	// static config default and the deterministic pickDefault so a fresh
+	// session never lands on an arbitrary provider
+	fromLast := false
+	lastVariant := ""
+	if providerID == "" {
+		if p, m, v, ok := LastSelectedModel(); ok {
+			providerID, modelID, lastVariant = p, m, v
+			fromLast = true
 		}
 	}
 	if providerID == "" {
@@ -149,8 +162,13 @@ func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInp
 	}
 
 	// per-message thinking-effort level: an explicit prompt-input variant
-	// wins, else the session's persisted model variant ("" = provider default)
+	// wins, else the session's persisted model variant ("" = provider default).
+	// When the model itself came from the global last-selected state (the
+	// session had none of its own), its recorded variant rides along.
 	variant := variantOf(in.Variant, s.Model)
+	if variant == "" && fromLast {
+		variant = lastVariant
+	}
 
 	// the composer's pick becomes the session's model: prompts injected on
 	// the user's behalf (alarm wake-ups, board watchers) and compaction
@@ -158,6 +176,9 @@ func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInp
 	// used in the composer — not the one the session was created with. An
 	// effort-only change (no model switch) updates the persisted variant the
 	// same way. Skipped when nothing changed, to keep prompts off the disk.
+	// An explicit user pick also becomes the global last-selected model
+	// (UserPick marks composer-driven inputs; server-injected prompts —
+	// cards, cron, alarms, subagents — must never overwrite it).
 	if sel := in.Model; sel != nil && sel.ProviderID != "" && sel.ModelID != "" {
 		if s.Model == nil || s.Model.ProviderID != sel.ProviderID || s.Model.ID != sel.ModelID || s.Model.Variant != variant {
 			s.Model = &session.ModelRef{ProviderID: sel.ProviderID, ID: sel.ModelID, Variant: variant}
@@ -165,10 +186,16 @@ func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInp
 				i.Hub.Publish("session.updated", map[string]any{"sessionID": s.ID, "info": *s})
 			}
 		}
+		if in.UserPick {
+			recordLastModel(sel.ProviderID, sel.ModelID, variant)
+		}
 	} else if in.Variant != "" && s.Model != nil && s.Model.Variant != in.Variant {
 		s.Model.Variant = in.Variant
 		if err := i.Mgr.Save(s); err == nil {
 			i.Hub.Publish("session.updated", map[string]any{"sessionID": s.ID, "info": *s})
+		}
+		if in.UserPick {
+			recordLastModel(s.Model.ProviderID, s.Model.ID, in.Variant)
 		}
 	}
 
@@ -197,6 +224,12 @@ func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInp
 	// first-message title generation
 	if firstUserMessage(i, s) {
 		go i.generateTitle(s, userParts, resolved, model)
+	}
+
+	// Claude CLI backend: the `claude` binary owns history and auth, so the
+	// turn is a single spawn+resume instead of the HTTP step loop below.
+	if resolved.Protocol == "claude-cli" {
+		return i.runClaudeTurn(ctx, s, in, resolved, model, agentName, agent, userMsg, variant)
 	}
 
 	var asst session.AssistantMessage
@@ -473,24 +506,27 @@ type partInput struct {
 	Agent       string `json:"agent,omitempty"`
 }
 
-// defaultModelSel resolves the default model the same way the web UI's
-// Start button does when the user has not pinned one in the picker
-// (refreshProviders): the first connected provider — keyed ones first,
-// local runtimes last — with its preferred model. Server-side starts
-// (scheduler, board tool, done-link) pin this on the session and the
-// prompt so they land on the same model a manual click would use, instead
-// of falling into the config/pickDefault fallbacks. Returns nil when
-// nothing usable is connected, leaving the choice to the prompt-time
-// fallbacks.
-func defaultModelSel(dir string) *ModelSel {
+// defaultModelSel resolves the default model for server-side starts
+// (scheduler, board tool, done-link, cron): the globally last-selected
+// model — what the user last picked in any composer — when there is one,
+// else the same pick the web UI's Start button makes when the user has not
+// pinned one (refreshProviders): the first connected provider — keyed ones
+// first, local runtimes last — with its preferred model. The returned
+// variant is the last selection's thinking level ("" when none). Returns
+// nil when nothing usable is connected, leaving the choice to the
+// prompt-time fallbacks.
+func defaultModelSel(dir string) (*ModelSel, string) {
+	if p, m, v, ok := LastSelectedModel(); ok {
+		return &ModelSel{ProviderID: p, ModelID: m}, v
+	}
 	all, _ := provider.List(dir)
 	for _, id := range provider.SortedKeys(all) {
 		r := all[id]
 		if mid := provider.PreferredModel(r); mid != "" {
-			return &ModelSel{ProviderID: r.ID, ModelID: mid}
+			return &ModelSel{ProviderID: r.ID, ModelID: mid}, ""
 		}
 	}
-	return nil
+	return nil, ""
 }
 
 // deterministic default provider pick: keyed providers first, local runtimes last

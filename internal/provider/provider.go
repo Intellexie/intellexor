@@ -27,14 +27,17 @@ type Resolved struct {
 	ID       string
 	Name     string
 	Npm      string
-	Protocol string // anthropic | openai | gemini
+	Protocol string // anthropic | openai | gemini | claude-cli
 	APIKey   string
 	BaseURL  string
 	Headers  map[string]string
 	Models   map[string]Model
 	Env      []string
-	Source   string // env | config | custom | api | wellknown
+	Source   string // env | config | custom | api | wellknown | cli
 	OAuth    *auth.Info
+	// Command is the external binary to spawn for CLI-backed protocols
+	// (claude-cli): provider.<id>.options.command, default "claude".
+	Command string
 }
 
 func envKeys(envs []string) (string, bool) {
@@ -51,7 +54,7 @@ func envKeys(envs []string) (string, bool) {
 // api override in config switches protocol.
 func protocolFor(npm string, url string, override string) string {
 	switch override {
-	case "anthropic", "gemini", "openai":
+	case "anthropic", "gemini", "openai", "claude-cli":
 		return override
 	}
 	return "openai"
@@ -63,6 +66,8 @@ func defaultBaseURL(protocol string) string {
 		return "https://api.anthropic.com/v1"
 	case "gemini":
 		return "https://generativelanguage.googleapis.com/v1beta"
+	case "claude-cli":
+		return "" // no HTTP endpoint: the CLI is spawned locally
 	default:
 		return "https://api.openai.com/v1"
 	}
@@ -180,6 +185,11 @@ func List(dir string) (map[string]*Resolved, string) {
 			}
 			r.Protocol = protocolFor(pc.Npm, "", pc.API)
 			r.BaseURL = defaultBaseURL(r.Protocol)
+			if r.Protocol == "claude-cli" && len(pc.Models) == 0 {
+				// the CLI provider works out of the box with its placeholder
+				// model; configured model ids are passed through as --model
+				r.Models[ClaudeCLIModelID] = Model{ID: ClaudeCLIModelID, Name: claudeCLIModelName(""), ToolCall: true}
+			}
 			if pc.Npm == "@ai-sdk/openai-compatible" || pc.Npm == "@openrouter/ai-sdk-provider" {
 				// url comes from options
 			}
@@ -197,6 +207,9 @@ func List(dir string) (map[string]*Resolved, string) {
 			order = append(order, id)
 		}
 	}
+
+	// built-in: Anthropic Claude via the local `claude` CLI, when installed
+	registerClaudeCLI(connected, &order, disabled)
 
 	// defaults from config model / small_model
 	for _, src := range []*config.Info{g, cfg} {
@@ -219,6 +232,9 @@ func applyOptions(r *Resolved, opts map[string]any) {
 	}
 	if v, ok := opts["baseURL"].(string); ok && v != "" {
 		r.BaseURL = v
+	}
+	if v, ok := opts["command"].(string); ok && v != "" {
+		r.Command = v
 	}
 	if v, ok := opts["api"].(string); ok && v != "" {
 		r.BaseURL = v

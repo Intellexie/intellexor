@@ -324,6 +324,9 @@ func (s *Server) sessionMessage(w http.ResponseWriter, r *http.Request) *apiErro
 	if len(in2.Parts) == 0 {
 		return badRequest("parts are required")
 	}
+	// a composer-driven prompt: its model/variant pick updates the global
+	// last-selected model
+	in2.UserPick = true
 	wp, perr := in.Prompt(sess, in2)
 	if perr != nil {
 		return badRequest(perr.Error())
@@ -344,6 +347,9 @@ func (s *Server) sessionPromptAsync(w http.ResponseWriter, r *http.Request) *api
 	if len(in2.Parts) == 0 {
 		return badRequest("parts are required")
 	}
+	// a composer-driven prompt: its model/variant pick updates the global
+	// last-selected model
+	in2.UserPick = true
 	go func() {
 		_, _ = in.Prompt(sess, in2)
 	}()

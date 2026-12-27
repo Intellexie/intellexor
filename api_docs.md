@@ -313,6 +313,8 @@ Body (`PromptInput`):
 Part objects are `Part`-shaped JSON; typical: `{"type":"text","text":"..."}` or `{"type":"file","mime":"image/png","url":"data:image/png;base64,...","filename":"..."}`.
 **200**: `WithParts` — the final assistant message (blocks until the run completes). **400** if `parts` empty or the prompt fails.
 
+**Model resolution** (both 3.13 and 3.14): an explicit `model` (or the session's persisted one) wins; else the agent's config `model` override (a value of `"auto"` counts as unset); else the **globally last-selected model** (`GET /provider`'s `last` — provider, model *and* thinking level, shared across all sessions, board cards, cron runs and subagents); else the config `model` key; else a deterministic provider pick. A prompt that carries an explicit `model`/`variant` from a client (i.e. a composer pick) updates the global last-selected state; server-injected prompts (cards, cron, alarms, subagents) never do.
+
 ### 3.14 `POST /session/{sessionID}/prompt_async` — async prompt
 
 Same body as 3.13. **204 No Content**, empty body. Progress arrives via SSE (`message.part.delta`, `message.part.updated`, `message.updated`, `session.status`, `session.idle`). **This is the intended interactive flow.**
@@ -625,11 +627,42 @@ All alarm mutations broadcast **`alarm.updated`** `{ "directory": "..." }` on ev
 
 ### 8.3 Providers & auth
 
-- `GET /provider` → `{ "all": [ { "id", "name", "source": "env"|"config"|"custom"|"api"|"wellknown", "env": [], "key"?, "options": {"apiKey":"","baseURL":"..."}, "models": {Model} } ], "default": {pid: mid}, "connected": [pid] }` — the real API key is never returned.
+- `GET /provider` → `{ "all": [ { "id", "name", "source": "env"|"config"|"custom"|"api"|"wellknown"|"cli", "env": [], "key"?, "options": {"apiKey":"","baseURL":"..."}, "models": {Model} } ], "default": {pid: mid}, "connected": [pid], "last"?: { "providerID", "modelID", "variant"? } }` — the real API key is never returned. `source: "cli"` marks the built-in claude CLI provider (§8.3.1). `last` is the **globally last-selected model** (the provider/model/thinking level the user last picked in any composer, persisted app-wide in `<DataDir>/last-model.json`); absent until the first pick. Clients should use it as the composer default for fresh sessions instead of guessing a provider default.
 - `GET /provider/auth` → `{ "<providerID>": [ { "type": "api", "label": "api key" } ] }` (label `"api key (env)"` for env-sourced providers).
 - `PUT /auth/{providerID}` — body is one `auth.Info`: `{ "type": "api", "key": "sk-..." }` or oauth shape `{ "type": "oauth", "access", "refresh", "expires", "accountId" }`. Written to `<DataDir>/auth.json`. **200** `true`.
 - `DELETE /auth/{providerID}` → `true`.
 - `POST /provider/{id}/oauth/authorize` → `null`; `POST /provider/{id}/oauth/callback` → `true` (stubs).
+
+#### 8.3.1 Claude CLI provider (`claude-cli`)
+
+Anthropic Claude can run through the local **`claude` CLI** (Claude Code) instead
+of an HTTP API. The provider id is `claude-cli`; it appears in `GET /provider`
+automatically when the `claude` binary resolves on `PATH`, or when a
+`provider.claude-cli` entry exists in config (set `"api": "claude-cli"` and
+optionally `"options": {"command": "/path/to/claude"}`). The CLI owns the
+credentials (`claude auth login`) and the conversation history: each turn the
+server spawns
+
+```
+claude -p --output-format stream-json --verbose --include-partial-messages \
+  [--model <modelID>] [--append-system-prompt <agent prompt>] [--resume <sessionID>]
+```
+
+in the session's directory with the prompt on stdin and the inherited
+environment. The CLI-reported `session_id` is stored on the session as
+`metadata.claudeSessionID` and passed back via `--resume` on later turns.
+Stream lines are mapped onto the normal parts (`text`, `reasoning`, `tool`
+with `state.status` running→completed/error, `retry`, `step-finish`); the
+CLI's `result.total_cost_usd` becomes the turn cost and its token counts the
+usage. Aborting the session kills the CLI's whole process group. Model ids
+other than the placeholder `claude-code` are passed through as `--model`.
+
+- `POST /provider/claude-cli/test` — the settings dialog's "Test connection":
+  runs a minimal prompt (`Reply with exactly: OK`, `--output-format json`)
+  through the configured CLI with a 30s timeout. **200**
+  `{ "ok": true, "result": "...", "sessionID"?: "..." }` on success, **200**
+  `{ "ok": false, "error": "<CLI stderr / timeout / unexpected output>" }`
+  otherwise (a failed test is a result, not an HTTP error).
 
 `provider.Model` shape:
 
@@ -968,6 +1001,7 @@ The server **never** sends `fs/*` or `terminal/*` requests.
 | `GET /config/providers`, `/config/files`, `/config/entries` | introspection |
 | `PUT/DELETE /config/provider/{pid}[/model/{mid}]`, `PUT/DELETE /config/agent/{aid}`, `POST /config/agent-order`, `PUT/DELETE /config/small-model` | config editing (`?file=` on DELETE) |
 | `GET /provider`, `GET /provider/auth`, `PUT/DELETE /auth/{pid}` | providers & keys |
+| `POST /provider/claude-cli/test` | claude CLI "Test connection" (§8.3.1) |
 | `GET/POST /project`, `GET /project/current`, `PATCH /project/{id}` | projects (workspaces) |
 | `GET /path`, `GET /vcs`, `/vcs/status`, `/vcs/diff`, `/vcs/diff/raw` | paths & git |
 | `GET /agent`, `GET /command`, `GET /mcp` | agents, commands, mcp |
@@ -1041,7 +1075,7 @@ The composer is the heart of the app. Requirements:
   - otherwise → `POST /session/{id}/prompt_async` with `{agent, model?, parts}`.
 - **Slash-command menu:** typing `/` opens a filterable popover of `GET /command` results plus client-side UI commands (`/undo`, `/redo`, `/new`, `/models`); keyboard navigation (↑/↓/Enter/Tab/Escape); commands whose template contains `$ARGUMENTS`/`$1` keep the `/name ` prefix so arguments can be typed.
 - **Agent selector:** from `GET /agent` (built-ins plus config-defined agents), persisted per workspace; a persisted pick that no longer exists is toasted and reset to `build`.
-- **Model selector:** searchable popover over `GET /provider` (grouped by provider, sorted by `release_date` desc), persisted per workspace.
+- **Model selector:** searchable popover over `GET /provider` (grouped by provider, sorted by `release_date` desc), persisted per workspace. When nothing is pinned, the composer defaults to the server's globally last-selected model (`last` in the `GET /provider` response, thinking level included) instead of the first connected provider's default.
 - **Send/stop toggle:** while the session is busy the send button becomes **Stop** → `POST /session/{id}/abort`; **Escape also aborts**. After aborting, if the session is still busy ~1.5s later, toast "Abort requested — waiting for the running tool to exit…".
 - **Docks above the composer** (priority order: permissions > questions > todos; plus the mic dock when recording) — see §15.9.
 - **Hint row:** current git branch from `GET /vcs` (or "No Git").
@@ -1121,7 +1155,7 @@ Two-pane modal (side nav: **General / Providers / Agents / MCP**; Models reached
 - **Models:** per-provider list with capability badges (tools/reasoning/attachments/temperature) and limits. Add/Edit: model ID, name, capability checkboxes, context/output limits → `PUT /config/provider/{id}/model/{mid} {file, entry}`; `DELETE …?file=…`.
 - **Agents:** one unified list in effective order (from `GET /agent`, which is sorted by `order`), covering built-ins (badged `built-in`, or `built-in override` when a config entry exists), config-defined agents and hidden ones. Reorder with ↑/↓ buttons → `POST /config/agent-order {file, agents: [names…]}` (a config-file select picks where pure built-ins get their `{order}` entries); the composer dropdown and Tab cycle follow the same order. Edit (including built-ins): name (fixed), description, model (`provider/model`), mode (subagent/primary/all), system prompt (empty on a built-in keeps the built-in prompt), hidden checkbox, tool-group checkboxes (all checked = no restriction, nothing written) → `PUT /config/agent/{name} {file, entry}` (entry edited in place; unknown fields preserved; a built-in without an entry writes a new override to the chosen file). Remove: config agents `DELETE /config/agent/{id}?file=…`; overridden built-ins the same (restores the built-in); pure built-ins are hidden/unhidden via `PUT /config/agent/{name} {file, entry: {hidden: true|false}}`. After any write, re-fetch `GET /agent`.
 - **MCP:** servers from `GET /config/entries` (`mcp` section) merged with live state from `GET /mcp` — status dot (connected/connecting/failed/disabled), type badge, tool count and the qualified `<server>_<tool>` list, config-file path. Failed servers offer **Reconnect** (`POST /mcp/{name}/reconnect`). Add/Edit form: name, type (remote = streamable HTTP with URL + headers; local = stdio command + environment), enabled checkbox, target config file → `PUT /config/mcp/{name} {file, entry}` (whole-entry replace; unknown fields preserved). Remove: `DELETE /config/mcp/{name}?file=…` with confirm. The dialog refreshes on `mcp.updated`.
-- After any config write, re-fetch `GET /provider` (and auto-pick a default model if none is selected).
+- After any config write, re-fetch `GET /provider` (and auto-pick a default model if none is selected — preferring the globally last-selected one).
 
 ### 15.11 Extras
 

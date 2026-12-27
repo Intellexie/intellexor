@@ -152,6 +152,7 @@ func (s *Server) Handler() http.Handler {
 		return nil
 	})
 	handle("POST /provider/{providerID}/oauth/callback", s.okTrue)
+	handle("POST /provider/claude-cli/test", s.testClaudeCLI)
 
 	// projects (opencode-compatible view of workspaces; creation is explicit
 	// here where opencode resolves projects implicitly from the request dir)

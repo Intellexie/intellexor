@@ -90,10 +90,11 @@ func sweepCrons(i *Instance, projectID string, now int64) {
 // job's state consistent even if the provider errors out.
 //
 // Like startCard, the model is pinned on the session and the prompt — the
-// UI-equivalent default — so a run lands on the same model a manual prompt
-// would use instead of the config/pickDefault fallbacks.
+// global last-selected model (or the UI-equivalent default when nothing is
+// recorded yet) — so a run lands on the model the user actually uses
+// instead of the config/pickDefault fallbacks.
 func runCronJob(i *Instance, projectID string, j cron.Job) {
-	sel := defaultModelSel(i.Directory)
+	sel, selVariant := defaultModelSel(i.Directory)
 	sess := &session.Session{
 		ProjectID: projectID,
 		Directory: i.Directory,
@@ -101,7 +102,7 @@ func runCronJob(i *Instance, projectID string, j cron.Job) {
 		Agent:     "build",
 	}
 	if sel != nil {
-		sess.Model = &session.ModelRef{ID: sel.ModelID, ProviderID: sel.ProviderID}
+		sess.Model = &session.ModelRef{ID: sel.ModelID, ProviderID: sel.ProviderID, Variant: selVariant}
 	}
 	if err := i.Mgr.Create(sess); err != nil {
 		return
@@ -114,5 +115,5 @@ func runCronJob(i *Instance, projectID string, j cron.Job) {
 	// connected web clients refresh the cron list (new session, hourglass)
 	i.Hub.Publish("cron.updated", map[string]any{"directory": i.Directory})
 	raw, _ := json.Marshal(map[string]any{"type": "text", "text": j.Prompt})
-	_, _ = i.Prompt(sess, PromptInput{Agent: "build", Model: sel, Parts: []json.RawMessage{raw}})
+	_, _ = i.Prompt(sess, PromptInput{Agent: "build", Model: sel, Variant: selVariant, Parts: []json.RawMessage{raw}})
 }

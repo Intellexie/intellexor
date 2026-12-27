@@ -20,3 +20,10 @@ func killTree(cmd *exec.Cmd) {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 }
+
+// SetPgroup is the exported form used by other packages that spawn external
+// agent processes (the claude CLI backend).
+func SetPgroup(cmd *exec.Cmd) { setPgroup(cmd) }
+
+// KillTree is the exported form of killTree (see above).
+func KillTree(cmd *exec.Cmd) { killTree(cmd) }

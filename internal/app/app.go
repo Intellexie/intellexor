@@ -58,6 +58,12 @@ type PromptInput struct {
 	System    string            `json:"system,omitempty"`
 	Variant   string            `json:"variant,omitempty"`
 	Parts     []json.RawMessage `json:"parts"`
+	// UserPick marks Model/Variant as an explicit composer selection: the
+	// pick updates the global last-selected model. Server-injected prompts
+	// (board cards, cron runs, alarm wake-ups, subagents) leave it false so
+	// their pinned model never overwrites the user's choice. Not decodable
+	// from the wire — user-facing entry points set it explicitly.
+	UserPick bool `json:"-"`
 }
 
 type ModelSel struct {

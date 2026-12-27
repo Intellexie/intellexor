@@ -178,6 +178,14 @@ func (i *Instance) Compact(s *session.Session, providerID, modelID string) (sess
 	if pid == "" && s.Model != nil {
 		pid, mid = s.Model.ProviderID, s.Model.ID
 	}
+	// the global last-selected model, like the prompt loop — a session
+	// without its own model compacts on what the user actually uses, not
+	// the config default
+	if pid == "" {
+		if p, m, _, ok := LastSelectedModel(); ok {
+			pid, mid = p, m
+		}
+	}
 	if pid == "" {
 		if m := config.Merge(i.Directory).Model; m != "" {
 			pid, mid, _ = strings.Cut(m, "/")

@@ -71,7 +71,7 @@ func TestServeWebGzip(t *testing.T) {
 	}
 
 	// wasm is never gzipped (already compressed).
-	req4, _ := http.NewRequest("GET", ts.URL+"/stt/ort-wasm-simd-threaded.mjs", nil)
+	req4, _ := http.NewRequest("GET", ts.URL+"/stt/ort/ort-wasm-simd-threaded.mjs", nil)
 	req4.Header.Set("Accept-Encoding", "gzip")
 	res4, err := http.DefaultClient.Do(req4)
 	if err != nil {

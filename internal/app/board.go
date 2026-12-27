@@ -271,19 +271,22 @@ func startCard(i *Instance, projectID, cardID string) (string, error) {
 	}
 	// the card picks its agent and model, falling back to the defaults:
 	// agent "" runs the build agent; model "" (or an unparseable value)
-	// pins the UI-equivalent default — first connected provider with its
-	// preferred model — so a scheduled, tool-driven or dependency start
-	// lands on the same model a manual click would pick, never on whatever
-	// the prompt-time fallbacks (config model, pickDefault) would scrape
-	// together. With nothing connected, stay unpinned and let the prompt
-	// resolve (and error) as usual.
+	// pins the global last-selected model — what the user last picked in
+	// any composer — or, with nothing recorded yet, the UI-equivalent
+	// default (first connected provider with its preferred model), so a
+	// scheduled, tool-driven or dependency start lands on the model the
+	// user actually uses, never on whatever the prompt-time fallbacks
+	// (config model, pickDefault) would scrape together. With nothing
+	// connected, stay unpinned and let the prompt resolve (and error) as
+	// usual.
 	agentName := card.Agent
 	if agentName == "" {
 		agentName = "build"
 	}
 	sel := cardModelSel(card.Model)
+	selVariant := ""
 	if sel == nil {
-		sel = defaultModelSel(i.Directory)
+		sel, selVariant = defaultModelSel(i.Directory)
 	}
 	sess := &session.Session{
 		ProjectID: projectID,
@@ -313,7 +316,7 @@ func startCard(i *Instance, projectID, cardID string) (string, error) {
 		sess.Worktree = &session.WorktreeInfo{Branch: wt.Branch, Path: wt.Path, Base: wt.Base}
 	}
 	if sel != nil {
-		sess.Model = &session.ModelRef{ID: sel.ModelID, ProviderID: sel.ProviderID}
+		sess.Model = &session.ModelRef{ID: sel.ModelID, ProviderID: sel.ProviderID, Variant: selVariant}
 	}
 	if err := i.Mgr.Create(sess); err != nil {
 		return "", err
@@ -349,7 +352,7 @@ func startCard(i *Instance, projectID, cardID string) (string, error) {
 		parts = append(parts, b)
 	}
 	go func() {
-		_, _ = i.Prompt(sess, PromptInput{Agent: agentName, Model: sel, Parts: parts})
+		_, _ = i.Prompt(sess, PromptInput{Agent: agentName, Model: sel, Variant: selVariant, Parts: parts})
 	}()
 	started = true
 	// live status: the card is running from here until its session goes idle
