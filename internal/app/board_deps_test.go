@@ -40,6 +40,7 @@ func setupBoardTest(t *testing.T, h http.HandlerFunc, boardCfg string) (*Instanc
 		t.Fatal(err)
 	}
 	i := New(work)
+	waitInstanceIdle(t, i)
 	s := &session.Session{ProjectID: store.ProjectID(work), Directory: work, Title: "board test"}
 	if err := i.Mgr.Create(s); err != nil {
 		t.Fatal(err)

@@ -86,11 +86,31 @@ func setupAbortTest(t *testing.T, h http.HandlerFunc) (*Instance, *session.Sessi
 	}
 
 	i := New(work)
+	waitInstanceIdle(t, i)
 	s := &session.Session{ProjectID: store.ProjectID(work), Directory: work, Title: "abort test"}
 	if err := i.Mgr.Create(s); err != nil {
 		t.Fatal(err)
 	}
 	return i, s
+}
+
+// waitInstanceIdle registers a cleanup that waits for all of the instance's
+// background runs to finish. Prompt run loops, board watcher pings and the
+// dependency scheduler keep writing to the data dir after the test's last
+// assertion, and t.TempDir's RemoveAll races those writes, failing the test
+// with "directory not empty". Cleanups run LIFO, so registering this right
+// after New() (i.e. after t.TempDir) makes it run before the removal.
+func waitInstanceIdle(t *testing.T, i *Instance) {
+	t.Helper()
+	t.Cleanup(func() {
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) && len(i.Statuses()) > 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+		// SetStatus(idle) is the run loop's last act, but give any writers
+		// outside the status tracking a beat to land.
+		time.Sleep(150 * time.Millisecond)
+	})
 }
 
 func textInput(text string) PromptInput {

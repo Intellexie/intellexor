@@ -63,6 +63,7 @@ func setupClaudeTest(t *testing.T, command string) (*Instance, *session.Session)
 	}
 
 	i := New(work)
+	waitInstanceIdle(t, i)
 	s := &session.Session{ProjectID: store.ProjectID(work), Directory: work, Title: "claude test"}
 	if err := i.Mgr.Create(s); err != nil {
 		t.Fatal(err)
