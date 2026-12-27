@@ -1,14 +1,25 @@
 /*
- * Intellexor STT worker: transformers.js (onnxruntime-web) behind the task
- * protocol mic.js speaks. Runs NVIDIA Parakeet (onnx-community/
- * parakeet-ctc-0.6b-ONNX, CTC — fp16 on GPU, q8 on CPU). The model choice is
- * a hard requirement: Parakeet, not Whisper. WebGPU when available, CPU wasm
- * otherwise. Everything runs client-side — audio never leaves the browser.
+ * Intellexor STT worker: parakeet.js (onnxruntime-web) behind the task
+ * protocol mic.js speaks. Runs NVIDIA Parakeet TDT 0.6B v2 from
+ * ysdede/parakeet-tdt-0.6b-v2-onnx — the configuration proven to work in
+ * browsers by https://github.com/ysdede/parakeet.js: fp32 encoder on WebGPU
+ * with the int8 decoder on wasm, falling back to int8/wasm everywhere when
+ * WebGPU is unavailable. The model choice is a hard requirement: Parakeet,
+ * not Whisper. Everything runs client-side — audio never leaves the browser.
  *
- * The engine (transformers.min.js + onnxruntime wasm, ~42 MB) ships embedded
- * with the app and is served from /stt/. The model (~1.2 GB) is downloaded
- * once from the Hugging Face hub on first use and cached by transformers.js
- * in Cache Storage ("transformers-cache"); later sessions load from cache.
+ * Why parakeet.js instead of transformers.js: transformers.js buffers whole
+ * model files and wraps them in a Response for its cache — Chrome rejects
+ * buffers over ~2 GB ("ArrayBuffer/ArrayBufferView size exceeds the
+ * supported range"), which broke both the CTC model's fp16 export (broken
+ * weights: all-NaN logits) and its fp32 export (2.4 GB). parakeet.js
+ * downloads to Blobs cached in IndexedDB and hands ORT blob URLs, which has
+ * no such limit — the 2.4 GB fp32 encoder loads fine.
+ *
+ * The engine ships embedded with the app and is served from /stt/ (ORT 1.24.1
+ * in /stt/ort/, parakeet.js in /stt/parakeet/). The model (~2.5 GB on GPU,
+ * ~0.7 GB on CPU) is downloaded once from the Hugging Face hub on first use
+ * and cached in IndexedDB ("parakeet-cache-db"); later sessions load from
+ * cache.
  *
  * Protocol (mirrors mic.js TaskClient): request/response messages carry
  * {id, dir:"receiver", type, payload} worker-bound and {id, dir:"sender",
@@ -16,17 +27,17 @@
  * {type:"progress", loaded, total} during model download, {type:"fallback"}
  * when WebGPU init failed and we dropped to CPU.
  */
-import { AutoProcessor, AutoTokenizer, AutoModelForCTC, env } from "./stt/transformers.min.js";
+import { fromHub } from "./stt/parakeet/index.js";
 
-// Serve the vendored onnxruntime-web binaries from the app itself — no CDN,
-// works fully offline once the model is cached.
-env.allowLocalModels = false;
-env.backends.onnx.wasm.wasmPaths = "/stt/";
+// Hard requirement: Parakeet. v2 is the parakeet.js default (English,
+// 1024-token vocab); v3 is the multilingual variant.
+const MODEL_KEY = "parakeet-tdt-0.6b-v2";
+const WASM_PATHS = "/stt/ort/";
+// Above this, use parakeet.js's sentence-aware long-audio path instead of a
+// single transcribe call.
+const LONG_AUDIO_SECS = 30;
 
-// Hard requirement: Parakeet (FastConformer CTC). Do not swap for Whisper.
-const MODEL = "onnx-community/parakeet-ctc-0.6b-ONNX";
-
-let transcriber = null; // {processor, model, tokenizer}
+let model = null;
 let progress = new Map(); // file -> {loaded, total}
 
 const post = (id, data) => self.postMessage({ id, dir: "sender", data });
@@ -35,7 +46,7 @@ const fail = (id, e) => self.postMessage({ id, dir: "sender", error: String((e &
 self.postMessage({ type: "intellexor-ready" });
 
 function onProgress(p) {
-  if (p.status !== "progress" || !p.file) return;
+  if (!p || !p.file) return;
   const cur = progress.get(p.file) || { loaded: 0, total: 0 };
   cur.loaded = p.loaded || 0;
   cur.total = p.total || cur.total;
@@ -45,108 +56,18 @@ function onProgress(p) {
   self.postMessage({ type: "progress", loaded, total: Math.max(total, 1) });
 }
 
-async function buildPipeline(device) {
+async function build(backend) {
   progress = new Map();
-  const opts = {
-    device,
-    // Parakeet is a single CTC model (no encoder/decoder split): fp16 on
-    // WebGPU, q8 on CPU wasm.
-    dtype: device === "webgpu" ? "fp16" : "q8",
-    progress_callback: onProgress,
-  };
-  // Loaded piecewise (not via pipeline) because the ASR pipeline's CTC path
-  // decodes argmax ids WITHOUT collapsing consecutive duplicates — any token
-  // the model holds for 2+ frames (80 ms each) is printed twice
-  // ("soundounds", "have have"). We decode ourselves, see transcribe().
-  const [processor, tokenizer, model] = await Promise.all([
-    AutoProcessor.from_pretrained(MODEL, { progress_callback: onProgress }),
-    AutoTokenizer.from_pretrained(MODEL, { progress_callback: onProgress }),
-    AutoModelForCTC.from_pretrained(MODEL, opts),
-  ]);
-  return { processor, tokenizer, model };
-}
-
-// Split a long recording into segments cut at the quietest point near each
-// target boundary. Parakeet handles minutes of audio, but browser engines
-// (wasm memory ceilings, WebGPU buffer limits, fp16 drift over very long
-// sequences) are far less forgiving than native runtimes — and one giant
-// sequence is exactly where transcripts start looping or dropping whole
-// sentences. Cutting at silence keeps every word intact.
-function splitChunks(samples, rate, targetSec = 25, searchSec = 4) {
-  if (samples.length <= rate * (targetSec + searchSec)) return [samples];
-  const chunks = [];
-  const win = Math.round(0.24 * rate); // quiet window we cut inside of
-  const step = Math.round(0.02 * rate);
-  let start = 0;
-  while (start < samples.length) {
-    const idealEnd = start + targetSec * rate;
-    if (samples.length - idealEnd <= searchSec * rate) {
-      chunks.push(samples.subarray(start));
-      break;
-    }
-    const lo = Math.max(start + rate, idealEnd - searchSec * rate); // never < 1s segments
-    const hi = Math.min(samples.length - win, idealEnd + searchSec * rate);
-    let best = lo, bestEnergy = Infinity;
-    for (let p = lo; p <= hi; p += step) {
-      let e = 0;
-      for (let i = p; i < p + win; i += 4) { const v = samples[i]; e += v * v; }
-      if (e < bestEnergy) { bestEnergy = e; best = p; }
-    }
-    const end = best + Math.round(win / 2); // cut mid-silence
-    chunks.push(samples.subarray(start, end));
-    start = end;
-  }
-  return chunks;
-}
-
-// Greedy CTC decode of one segment. Parakeet emits one token per ~80 ms
-// frame; a token held across consecutive frames is ONE token, so the argmax
-// stream must be collapsed (drop repeated ids, then blanks) before decoding.
-// transformers.js's own pipeline skips the collapse — the source of every
-// "soundounds" / "have have" doubling. Repeats separated by a blank are real
-// and kept: A A _ A decodes to "aa", not "a".
-async function ctcDecode({ processor, tokenizer, model }, samples) {
-  const rate = processor.feature_extractor.config.sampling_rate || 16000;
-  const blank = model.config.pad_token_id ?? tokenizer.pad_token_id ?? 1024;
-
-  const run = async (pcm) => await model(await processor(pcm));
-  let out = await run(samples);
-  // The exported graph deterministically produces all-NaN logits for some
-  // input lengths (seen with fp32 and q8 alike) — the transcript would come
-  // back empty. Appending a beat of silence changes the frame count, which
-  // is enough to dodge it; content is untouched.
-  if (hasNaN(out.logits.data)) {
-    const padded = new Float32Array(samples.length + Math.round(rate / 4));
-    padded.set(samples);
-    out = await run(padded);
-  }
-
-  // logits: [batch, frames, vocab] — batch is always 1, so frames/vocab are
-  // the last two dims and batch 0 starts at offset 0 of the flat buffer.
-  const nd = out.logits.dims.length;
-  const T = out.logits.dims[nd - 2];
-  const V = out.logits.dims[nd - 1];
-  const data = out.logits.data;
-  const ids = [];
-  let prev = blank;
-  for (let t = 0; t < T; t++) {
-    const off = t * V;
-    let best = blank, bestVal = -Infinity;
-    for (let v = 0; v < V; v++) {
-      const s = data[off + v];
-      if (s > bestVal) { bestVal = s; best = v; }
-    }
-    // a frame that stayed NaN decodes as blank, not as token 0 (<unk>)
-    if (best !== blank && best !== prev) ids.push(best);
-    prev = best;
-  }
-  if (ids.length === 0) return "";
-  return tokenizer.decode(ids, { skip_special_tokens: true }).trim();
-}
-
-function hasNaN(data) {
-  for (let i = 0; i < data.length; i++) if (Number.isNaN(data[i])) return true;
-  return false;
+  return await fromHub(MODEL_KEY, {
+    backend,
+    // GPU: fp32 encoder (the only correct encoder dtype on WebGPU — int8 is
+    // unsupported there and fp16 exports are broken) + int8 decoder on wasm.
+    // CPU: int8 everything.
+    encoderQuant: backend === "webgpu" ? "fp32" : "int8",
+    decoderQuant: "int8",
+    wasmPaths: WASM_PATHS,
+    progress: onProgress,
+  });
 }
 
 self.onmessage = async (e) => {
@@ -154,31 +75,30 @@ self.onmessage = async (e) => {
   if (id === undefined) return;
   try {
     if (type === "load") {
-      if (transcriber) { post(id, { device: payload.device }); return; }
-      let device = payload.device || "webgpu";
+      if (model) { post(id, { device: payload.device === "webgpu" ? "webgpu" : "wasm" }); return; }
+      const wantGpu = payload.device === "webgpu";
+      let device = "wasm";
       try {
-        transcriber = await buildPipeline(device);
+        model = await build(wantGpu ? "webgpu" : "wasm");
+        device = wantGpu ? "webgpu" : "wasm";
       } catch (err) {
-        // WebGPU can fail on old drivers or missing shader-f16 — drop to CPU.
-        if (device === "wasm") throw err;
+        // WebGPU can fail on old drivers or a missing adapter — drop to CPU.
+        if (!wantGpu) throw err;
         self.postMessage({ type: "fallback", error: String((err && err.message) || err) });
-        transcriber = await buildPipeline("wasm");
+        model = await build("wasm");
         device = "wasm";
       }
       post(id, { device });
     } else if (type === "transcribe") {
-      if (!transcriber) throw new Error("engine not loaded");
-      // Parakeet is CTC: no language/task prompt tokens. Long recordings
-      // are decoded in silence-aligned segments (see splitChunks) — the
-      // model itself handles long input, but browser runtimes degrade on
-      // one giant sequence.
-      const rate = transcriber.processor.feature_extractor.config.sampling_rate || 16000;
-      const chunks = splitChunks(payload.samples, rate);
-      let text = "";
-      for (let i = 0; i < chunks.length; i++) {
-        const t = await ctcDecode(transcriber, chunks[i]);
-        if (t) text += (text ? " " : "") + t;
-        self.postMessage({ type: "decode-progress", done: i + 1, total: chunks.length });
+      if (!model) throw new Error("engine not loaded");
+      const samples = payload.samples; // Float32Array, 16 kHz mono
+      let text;
+      if (samples.length > LONG_AUDIO_SECS * 16000) {
+        const out = await model.transcribeLongAudio(samples, 16000);
+        text = out && out.text ? out.text : "";
+      } else {
+        const out = await model.transcribe(samples, 16000);
+        text = out && out.utterance_text ? out.utterance_text : "";
       }
       post(id, { text: text.trim() });
     } else {

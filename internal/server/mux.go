@@ -377,11 +377,11 @@ var (
 func wasmETag() string {
 	wasmTagOnce.Do(func() {
 		h := sha256.New()
-		// Hash every vendored wasm (the onnxruntime binaries under stt/);
+		// Hash every vendored wasm (the onnxruntime binaries under stt/ort/);
 		// large but done once per process.
 		for _, name := range []string{
-			"stt/ort-wasm-simd-threaded.asyncify.wasm",
-			"stt/ort-wasm-simd-threaded.wasm",
+			"stt/ort/ort-wasm-simd-threaded.jsep.wasm",
+			"stt/ort/ort-wasm-simd-threaded.wasm",
 		} {
 			f, err := web.FS().Open(name)
 			if err != nil {

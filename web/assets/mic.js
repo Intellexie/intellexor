@@ -1,25 +1,24 @@
 "use strict";
 
 /*
- * Browser speech-to-text for Intellexor: transformers.js (onnxruntime-web)
- * in a dedicated module Worker + NVIDIA Parakeet (parakeet-ctc-0.6b, CTC —
- * fp16 on GPU, q8 on CPU). The model is a hard requirement: Parakeet, not
- * Whisper. Everything runs client-side — audio never leaves the browser.
+ * Browser speech-to-text for Intellexor: parakeet.js (onnxruntime-web) in a
+ * dedicated module Worker + NVIDIA Parakeet TDT 0.6B v2. The model is a hard
+ * requirement: Parakeet, not Whisper. Everything runs client-side — audio
+ * never leaves the browser.
  *
  * Pure record → transcribe: click the mic to record, click again to stop;
  * the whole recording is decoded once and appended to the composer. No
  * real-time / partial transcription.
  *
- * The engine (transformers.min.js + onnxruntime wasm, ~42 MB) ships embedded
- * with the app and is served from /stt/. Inference runs on WebGPU when the
- * browser exposes it, with an automatic fallback to CPU wasm. The model
- * (~1.2 GB) is downloaded once from the Hugging Face hub on first use —
- * with a live progress bar — and cached by transformers.js in Cache Storage
- * ("transformers-cache"); later sessions load instantly from cache.
+ * The engine ships embedded with the app and is served from /stt/ (see
+ * stt-worker.js for the layout and why parakeet.js replaced transformers.js).
+ * Inference runs on WebGPU when the browser exposes it (fp32 encoder), with
+ * an automatic fallback to CPU wasm (int8). The model is downloaded once
+ * from the Hugging Face hub on first use — with a live progress bar — and
+ * cached in IndexedDB; later sessions load instantly from cache.
  */
 
 (function () {
-  const CACHE_NAME = "transformers-cache"; // transformers.js browser cache
   const TARGET_RATE = 16000;
 
   const S = {
@@ -29,11 +28,15 @@
     recordingSince: 0,
     error: "",
     decode: null, // {done, total} — chunked decode progress
+    targetSid: null, // composer the dictation targets (data-sid of its region)
   };
 
   let worker = null, client = null, loaded = false, loadPromise = null;
   let mediaStream = null, audioCtx = null, sourceNode = null, procNode = null, workletNode = null, sinkNode = null;
   let chunks = [], totalSamples = 0, tickTimer = null;
+  // onUpdate/onText receive the target session id so the app can rebuild the
+  // right composer and insert the transcript there (tiles have one composer
+  // each; dictation belongs to the tile whose mic was clicked).
   const hooks = { onUpdate: () => {}, onText: () => {}, toast: () => {} };
 
   const el = (tag, cls, html) => {
@@ -43,7 +46,9 @@
     return e;
   };
   const fmtMB = (n) => (n / 1048576).toFixed(1) + " MB";
-  const upd = () => hooks.onUpdate();
+  // fp32 encoder (GPU) ~2.5 GB with the int8 decoder; int8 everything (CPU) ~0.7 GB
+  const modelSize = () => (S.device === "wasm" ? "~0.7 GB" : "~2.5 GB");
+  const upd = () => hooks.onUpdate(S.targetSid);
   const recSecs = () => Math.max(0, Math.round((Date.now() - S.recordingSince) / 1000));
 
   // The composer rebuilds on every update — never do it more than ~5x/s.
@@ -57,8 +62,15 @@
     const now = Date.now();
     if (now - lastUpd > 200) { lastUpd = now; upd(); }
   };
+  // The dictation target's composer region. Only the current session's
+  // region carries the #composer-region id; tiled panes are found by sid.
+  const regionEl = (sid) => {
+    if (sid == null) return document.querySelector("#composer-region");
+    const v = window.CSS && CSS.escape ? CSS.escape(String(sid)) : String(sid).replace(/"/g, '\\"');
+    return document.querySelector('.composer-region[data-sid="' + v + '"]');
+  };
   const patch = (sel, fn) => {
-    const region = document.querySelector("#composer-region");
+    const region = regionEl(S.targetSid);
     if (!region) return;
     const t = region.querySelector(sel);
     if (t) fn(t);
@@ -95,7 +107,9 @@
           return;
         }
         if (msg.type === "fallback") {
+          S.device = "wasm";
           hooks.toast("WebGPU unavailable — speech-to-text falling back to CPU", true);
+          upd();
           return;
         }
         if (msg.type === "decode-progress") {
@@ -150,10 +164,12 @@
       loadPromise = (async () => {
         try {
           await ensureWorker();
+          // provisional — the worker confirms (or falls back to wasm)
+          S.device = navigator.gpu ? "webgpu" : "wasm";
           const res = await client.post("load", {
             device: navigator.gpu ? "webgpu" : "wasm",
           });
-          S.device = (res && res.device) || "";
+          S.device = (res && res.device) || "wasm";
           loaded = true;
           S.state = "ready";
           upd();
@@ -278,10 +294,11 @@
       upd();
     };
     if (totalSamples > 0) {
+      const targetSid = S.targetSid;
       const all = mergeChunks(chunks, totalSamples);
       chunks = [];
       decodeSamples(all)
-        .then((text) => { finish(); if (text) hooks.onText(text); })
+        .then((text) => { finish(); if (text) hooks.onText(text, targetSid); })
         .catch((e) => {
           hooks.toast("Transcription failed: " + (e.message || e), true);
           finish();
@@ -291,9 +308,14 @@
     }
   }
 
-  async function toggle() {
+  async function toggle(region) {
     if (S.state === "recording") { stopRecording(); return; }
     if (S.state === "decoding") return;
+    // Dictation targets the composer whose mic was clicked — in tiled mode
+    // that can be a pane other than the current session's. Stopping (or a
+    // second click while decoding) must not re-target, so this is only set
+    // when a new recording starts.
+    S.targetSid = region && region.dataset ? region.dataset.sid : null;
     if (!window.caches) {
       hooks.toast("Speech-to-text needs a secure context (https:// or localhost)", true);
       return;
@@ -319,7 +341,14 @@
 
   async function clearCache() {
     try {
-      await caches.delete(CACHE_NAME);
+      // parakeet.js caches model blobs in IndexedDB ("parakeet-cache-db").
+      const del = await new Promise((resolve, reject) => {
+        const req = indexedDB.deleteDatabase("parakeet-cache-db");
+        req.onsuccess = () => resolve(true);
+        req.onerror = () => reject(req.error || new Error("deleteDatabase failed"));
+        req.onblocked = () => resolve(true); // another tab holds it open
+      });
+      if (!del) throw new Error("deleteDatabase blocked");
       S.progress = { loaded: 0, total: 0 };
       hooks.toast("Cached speech model deleted (reload to re-download)");
     } catch (e) {
@@ -327,15 +356,18 @@
     }
   }
 
-  function dockNode() {
+  function dockNode(sid) {
     if (S.state === "idle" || S.state === "ready") return null;
+    // The dock belongs only in the composer dictation is targeting; other
+    // tiles (re)building their composer must not get a copy.
+    if (sid !== undefined && sid !== S.targetSid) return null;
     const d = el("div", "dock mic-dock");
     if (S.state === "loading") {
       const { loaded: done, total } = S.progress;
       const pct = total > 0 ? Math.min(100, (done / total) * 100) : 0;
       const head = el("div", "d-head");
       head.innerHTML =
-        `<span class="d-title">Downloading speech model <span class="mic-model">parakeet-ctc-0.6b · ${S.device || "webgpu"} · ~1.2 GB</span></span>` +
+        `<span class="d-title">Downloading speech model <span class="mic-model">parakeet-tdt-0.6b-v2 · ${S.device === "wasm" ? "cpu" : "webgpu"} · ${modelSize()}</span></span>` +
         `<span class="mic-dl-pct mic-dock-pct">${pct.toFixed(0)}%</span>`;
       d.appendChild(head);
       const bar = el("div", "mic-progress");
@@ -361,15 +393,15 @@
       const head = el("div", "d-head");
       const dev = S.device === "webgpu" ? "On GPU" : "On CPU";
       head.innerHTML = `<span class="d-title">Transcribing<span class="mic-decode-prog">${decodeProg()}</span>…</span>` +
-        (S.device ? `<span class="mic-device">${dev}</span>` : "");
+        `<span class="mic-device">${dev}</span>`;
       d.appendChild(head);
     }
     return d;
   }
 
   function cancelDownload() {
-    // transformers.js downloads can't be aborted cleanly — kill the worker
-    // and start over on the next toggle.
+    // Model downloads can't be aborted cleanly — kill the worker and start
+    // over on the next toggle.
     if (worker) { try { worker.terminate(); } catch {} }
     worker = null; client = null; loaded = false; loadPromise = null;
     S.state = "idle";
@@ -380,6 +412,8 @@
     init(h) { Object.assign(hooks, h); },
     toggle,
     state: () => S.state,
+    // true when the given composer region's session is the dictation target
+    targets: (sid) => S.targetSid != null && sid === S.targetSid,
     dockNode,
     clearCache,
   };

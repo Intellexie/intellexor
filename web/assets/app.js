@@ -53,25 +53,41 @@ function saveCurrentPicks() {
   map[S.current] = { model: S.model, effort: S.effort, agent: S.agent };
   savePicksMap(map);
 }
-// First connected provider's default model (or its default model id, else its
-// first model) — the fallback used when nothing is selected.
+// The composer default when nothing is pinned: the server's globally
+// last-selected model (what the user last picked in any session, card or
+// subagent — S.providers.last), falling back to the first connected
+// provider's default model id, else its first model.
 function autoModel() {
+  const last = S.providers && S.providers.last;
+  if (last && last.providerID && last.modelID) return { providerID: last.providerID, modelID: last.modelID };
   const first = S.providers.all[0];
   if (!first) return null;
   const defId = S.providers.default[first.id];
   const mid = defId && first.models[defId] ? defId : Object.keys(first.models)[0];
   return mid ? { providerID: first.id, modelID: mid } : null;
 }
+// Fill S.model from the workspace default when the tab has none. When the
+// adopted model is the server's last-selected one, its thinking level is
+// adopted too (unless the user already picked an effort).
+function fillDefaultModel() {
+  if (S.model) return;
+  S.model = autoModel();
+  const last = S.providers && S.providers.last;
+  if (S.model && last && S.model.providerID === last.providerID && S.model.modelID === last.modelID && !S.effort) {
+    S.effort = last.variant || "";
+  }
+}
 // Load the current tab's picks into S (called on every tab switch in route).
 // Stored values win; missing ones fall back to the workspace defaults, and an
-// empty model additionally falls back to autoModel(). A persisted agent that
-// no longer exists resets to build instead of being kept.
+// empty model additionally falls back to fillDefaultModel() (the server's
+// last-selected model, else the first connected provider's default). A
+// persisted agent that no longer exists resets to build instead of being kept.
 function applyTabPicks() {
   const p = tabPicks(S.current) || {};
   S.model = "model" in p ? p.model || null : JSON.parse(wsGet("model") || "null");
   S.agent = "agent" in p ? p.agent || "build" : wsGet("agent") || "build";
   S.effort = "effort" in p ? p.effort || "" : wsGet("effort") || "";
-  if (!S.model) S.model = autoModel();
+  if (!S.model) fillDefaultModel();
   if (S.agent && S.agents.length && !agentNames().includes(S.agent)) S.agent = "build";
 }
 
@@ -7136,7 +7152,7 @@ function buildComposerRegion(region, sid) {
     inner.appendChild(buildTodosDock(todos));
   }
   if (window.IntellexorMic) {
-    const micDock = IntellexorMic.dockNode();
+    const micDock = IntellexorMic.dockNode(sid);
     if (micDock) inner.appendChild(micDock);
   }
 
@@ -7245,9 +7261,10 @@ function buildComposerRegion(region, sid) {
 
   const busy = isBusy(sid);
   if (window.IntellexorMic) {
-    const micBtn = el("button", "c-btn mic-btn" + (IntellexorMic.state() === "recording" ? " recording" : ""), ICONS.mic);
+    const micRecording = IntellexorMic.state() === "recording" && IntellexorMic.targets(sid);
+    const micBtn = el("button", "c-btn mic-btn" + (micRecording ? " recording" : ""), ICONS.mic);
     micBtn.title = "Dictate (speech to text, runs locally)";
-    micBtn.onclick = () => IntellexorMic.toggle();
+    micBtn.onclick = () => IntellexorMic.toggle(micBtn.closest(".composer-region"));
     actions.appendChild(micBtn);
   }
   const send = el("button", "c-btn send-btn " + (busy ? "stop" : "send"), busy ? ICONS.stop : ICONS.up);
@@ -7572,8 +7589,8 @@ function openModelPicker(anchor, current, onPick, allowClear) {
     list.innerHTML = "";
     if (allowClear) {
       const def = el("button", "p-item" + (!current ? " on" : ""));
-      def.innerHTML = `<span>Default model</span><span class="pm">first connected</span>`;
-      def.title = "Use the default model (first connected provider's preferred model)";
+      def.innerHTML = `<span>Default model</span><span class="pm">last selected</span>`;
+      def.title = "Use the default model (the globally last-selected model, else the first connected provider's)";
       def.onclick = () => { closePopovers(); onPick(null); };
       list.appendChild(def);
     }
@@ -8390,7 +8407,7 @@ function renderSettingsProviders(content, show) {
       top.appendChild(el("div", "si-name", esc(cfg.name || id)));
       const nModels = Object.keys(cfg.models || {}).length;
       if (nModels) top.appendChild(el("span", "si-badge", nModels + " model" + (nModels === 1 ? "" : "s")));
-      top.appendChild(el("span", "si-badge", esc(providerTypeLabel(cfg.npm))));
+      top.appendChild(el("span", "si-badge", esc(cfg.api === "claude-cli" ? "claude-cli" : providerTypeLabel(cfg.npm))));
       if (cfg.api && cfg.api !== "openai") top.appendChild(el("span", "si-badge", esc(cfg.api)));
       top.appendChild(el("span", "si-spacer"));
       const cfgBtn = el("button", "btn secondary si-btn", "Configure models");
@@ -8437,14 +8454,18 @@ function openProviderForm(onSaved, existing) {
     nameIn.type = "text";
     nameIn.placeholder = "Display name (optional)";
     nameIn.value = editing ? existing.entry.name || "" : "";
-    // Provider type: only openai-compatible is supported for now. The value
-    // is the opencode npm package so the config stays schema-compatible.
+    // Provider type: openai-compatible (HTTP endpoint) or the Anthropic
+    // Claude CLI (spawns the local `claude` binary per turn).
     const typeSel = el("select", "m-select");
     const typeOpt = el("option");
     typeOpt.value = OPENAI_COMPATIBLE_NPM;
     typeOpt.textContent = "openai-compatible";
     typeSel.appendChild(typeOpt);
-    typeSel.value = OPENAI_COMPATIBLE_NPM;
+    const typeOptClaude = el("option");
+    typeOptClaude.value = "claude-cli";
+    typeOptClaude.textContent = "Anthropic Claude (claude CLI)";
+    typeSel.appendChild(typeOptClaude);
+    typeSel.value = editing && existing.entry.api === "claude-cli" ? "claude-cli" : OPENAI_COMPATIBLE_NPM;
     const keyIn = el("input");
     keyIn.type = "text";
     keyIn.placeholder = "API key (optional for local endpoints)";
@@ -8453,6 +8474,47 @@ function openProviderForm(onSaved, existing) {
     urlIn.type = "text";
     urlIn.placeholder = "Endpoint URL, e.g. http://localhost:8080/v1";
     urlIn.value = editing ? (existing.entry.options || {}).baseURL || "" : "";
+    const urlField = setField("Endpoint URL", urlIn, "Stored as options.baseURL.");
+    const keyField = setField("API key", keyIn, "Stored in the config file (options.apiKey).");
+
+    // claude CLI fields: setup note, optional binary path, test button
+    const claudeNote = el("div", "m-sub",
+      "Uses the Claude Code CLI installed on this machine — the app only calls it. " +
+      "Install it (npm install -g @anthropic-ai/claude-code), then run `claude auth login` once to sign in.");
+    claudeNote.style.whiteSpace = "pre-wrap";
+    const claudeCmdIn = el("input");
+    claudeCmdIn.type = "text";
+    claudeCmdIn.placeholder = "claude (default; full path if not on PATH)";
+    claudeCmdIn.value = editing ? (existing.entry.options || {}).command || "" : "";
+    const claudeTestRes = el("div", "m-sub", "");
+    const claudeTestBtn = el("button", "btn secondary", "Test connection");
+    claudeTestBtn.onclick = async () => {
+      claudeTestBtn.disabled = true;
+      claudeTestRes.textContent = "Running a minimal prompt through the CLI…";
+      try {
+        const res = await api("POST", "/provider/claude-cli/test", {});
+        if (res.ok) {
+          claudeTestRes.textContent = "Connected: " + (res.result || "OK");
+        } else {
+          claudeTestRes.textContent = "Failed: " + (res.error || "unknown error");
+        }
+      } catch (e) {
+        claudeTestRes.textContent = "Failed: " + (e.message || String(e));
+      }
+      claudeTestBtn.disabled = false;
+    };
+    const claudeCmdField = setField("CLI command", claudeCmdIn, "Optional override, stored as options.command.");
+    const claudeTestField = setField("", claudeTestBtn);
+    claudeTestField.appendChild(claudeTestRes);
+    const claudeFields = [claudeNote, claudeCmdField, claudeTestField];
+    const httpFields = [urlField, keyField];
+    const syncTypeFields = () => {
+      const isClaude = typeSel.value === "claude-cli";
+      for (const f of httpFields) f.style.display = isClaude ? "none" : "";
+      for (const f of claudeFields) f.style.display = isClaude ? "" : "none";
+    };
+    typeSel.addEventListener("change", syncTypeFields);
+    syncTypeFields();
     const fileSel = el("select", "m-select");
     if (editing) {
       // edits go back to the file the provider is defined in
@@ -8473,19 +8535,33 @@ function openProviderForm(onSaved, existing) {
       const id = editing ? existing.id : idIn.value.trim();
       if (!id) { err.textContent = "Provider ID is required."; idIn.focus(); return; }
       if (!fileSel.value) { err.textContent = "No config file available."; return; }
-      const url = urlIn.value.trim();
-      if (!url) { err.textContent = "Endpoint URL is required for openai-compatible providers."; urlIn.focus(); return; }
       // start from the stored entry so models and unknown fields survive
       const entry = editing ? JSON.parse(JSON.stringify(existing.entry || {})) : {};
-      entry.npm = typeSel.value;
-      const name = nameIn.value.trim();
-      if (name) entry.name = name; else delete entry.name;
-      const options = { ...(entry.options || {}) };
-      options.baseURL = url;
-      const key = keyIn.value.trim();
-      if (key) options.apiKey = key; else delete options.apiKey;
-      entry.options = options;
-      delete entry.api; // protocol is implied by the provider type
+      const isClaude = typeSel.value === "claude-cli";
+      if (isClaude) {
+        const url = urlIn.value.trim();
+        if (url) { err.textContent = "Endpoint URL does not apply to the claude CLI provider."; return; }
+        entry.api = "claude-cli";
+        delete entry.npm; // protocol comes from api
+        const options = { ...(entry.options || {}) };
+        delete options.baseURL;
+        delete options.apiKey;
+        const cmd = claudeCmdIn.value.trim();
+        if (cmd) options.command = cmd; else delete options.command;
+        entry.options = options;
+      } else {
+        const url = urlIn.value.trim();
+        if (!url) { err.textContent = "Endpoint URL is required for openai-compatible providers."; urlIn.focus(); return; }
+        entry.npm = typeSel.value;
+        const name = nameIn.value.trim();
+        if (name) entry.name = name; else delete entry.name;
+        const options = { ...(entry.options || {}) };
+        options.baseURL = url;
+        const key = keyIn.value.trim();
+        if (key) options.apiKey = key; else delete options.apiKey;
+        entry.options = options;
+        delete entry.api; // protocol is implied by the provider type
+      }
       save.disabled = true;
       try {
         await api("PUT", "/config/provider/" + encodeURIComponent(id), { file: fileSel.value, entry });
@@ -8504,10 +8580,13 @@ function openProviderForm(onSaved, existing) {
     }
     modal.append(
       setField("ID", idIn, 'The key under "provider" in the config file.'),
-      setField("Provider type", typeSel, "Only openai-compatible is supported for now."),
+      setField("Provider type", typeSel, typeSel.value === "claude-cli" ? "Runs the local claude CLI per turn; history and login live in the CLI." : "Only openai-compatible is supported for HTTP providers."),
       setField("Name", nameIn),
-      setField("Endpoint URL", urlIn, "Stored as options.baseURL."),
-      setField("API key", keyIn, "Stored in the config file (options.apiKey)."),
+      urlField,
+      keyField,
+      claudeNote,
+      claudeCmdField,
+      claudeTestField,
       setField("Config file", fileSel, editing ? undefined : "Which config file to save this provider into."),
       err
     );
@@ -9240,7 +9319,7 @@ function openAgentForm(onSaved, existing) {
 async function refreshProviders() {
   try {
     S.providers = await get("/provider");
-    if (!S.model) S.model = autoModel();
+    if (!S.model) fillDefaultModel();
   } catch {}
   // The catalog can land after the first composer render (boot fetches in
   // parallel): rebuild the composer row so the model button and the effort
@@ -9379,15 +9458,15 @@ async function boot() {
 
   if (window.IntellexorMic) {
     IntellexorMic.init({
-      // dictation targets the current session's composer (the one carrying
-      // the #composer-region id); in tiled mode the other tiles keep theirs
-      onUpdate: () => renderComposerRegion(),
-      onText: (text) => {
-        const cur = composerDraft();
-        setComposerDraft((cur ? cur.trimEnd() + " " : "") + text);
-        const ta = $("#composer-region textarea");
+      // dictation targets the composer whose mic was clicked — in tiled mode
+      // that can be a pane other than the current session's
+      onUpdate: (sid) => renderComposerRegion(sid),
+      onText: (text, sid) => {
+        const cur = composerDraft(sid);
+        setComposerDraft((cur ? cur.trimEnd() + " " : "") + text, sid);
+        const ta = composerTa(sid);
         if (ta) {
-          ta.value = composerDraft();
+          ta.value = composerDraft(sid);
           autosize(ta);
           renderCmdMenu(ta);
           ta.focus();
