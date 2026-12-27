@@ -72,6 +72,8 @@ jobs:
       - name: Test (desktop tag)
         run: go test -tags desktop ./...
 
+  # Release-gating builds: linux + windows. These MUST succeed or no
+  # release is published.
   build:
     name: build ${{ matrix.goos }}/${{ matrix.goarch }}
     needs: test
@@ -84,6 +86,36 @@ jobs:
           - { goos: linux,   goarch: arm64, runs-on: ubuntu-24.04-arm, tags: "desktop,production,webkit2_41", cgo: "1" }
           - { goos: windows, goarch: amd64, runs-on: ubuntu-latest,    tags: "desktop,production", cgo: "0", gui: "1" }
           - { goos: windows, goarch: arm64, runs-on: ubuntu-latest,    tags: "desktop,production", cgo: "0", gui: "1" }
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      CGO_ENABLED: ${{ matrix.cgo }}
+    runs-on: ${{ matrix.runs-on }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/build-package
+        with:
+          goos: ${{ matrix.goos }}
+          goarch: ${{ matrix.goarch }}
+          tags: ${{ matrix.tags }}
+          cgo: ${{ matrix.cgo }}
+          cc: ${{ matrix.cc }}
+
+  # Best-effort darwin builds: GitHub's macOS runner capacity has repeatedly
+  # cancelled these outright ("job was not acquired by Runner ... even after
+  # multiple attempts", v0.0.51/v0.0.52) — a darwin failure or cancellation
+  # must not block the release. The release job waits for this job so its
+  # artifacts ship when it succeeds, but gates only on test + build.
+  build-darwin:
+    name: build ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: test
+    continue-on-error: true
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - { goos: darwin,  goarch: arm64, runs-on: macos-latest,     tags: "desktop,production", cgo: "1" }
           - { goos: darwin,  goarch: amd64, runs-on: macos-latest,     tags: "desktop,production", cgo: "1", cc: "clang -arch x86_64" }
     env:
@@ -94,60 +126,21 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/setup-go@v6
+      - uses: ./.github/actions/build-package
         with:
-          go-version-file: go.mod
-
-      - name: Install GUI dev headers (linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
-
-      - name: Build
-        shell: bash
-        run: |
-          ext=""
-          if [ "$GOOS" = "windows" ]; then ext=".exe"; fi
-          ldflags="-s -w -X github.com/Intellexie/intellexor/internal/session.Version=${GITHUB_REF_NAME}"
-          if [ "$GOOS" = "windows" ]; then ldflags="-H windowsgui $ldflags"; fi
-          if [ -n "${{ matrix.cc }}" ]; then export CC="${{ matrix.cc }}"; fi
-          if [ "$GOOS" = "darwin" ]; then
-            # Wails' darwin frontend uses UTType but never links its framework.
-            # CGO_LDFLAGS is passed to the linker unchecked; do NOT set
-            # CGO_LDFLAGS_ALLOW="-framework.*" — its regex matches the bare
-            # "-framework" token, which orphans the framework name and fails
-            # cgo validation with "invalid flag in #cgo LDFLAGS: Foundation".
-            export CGO_LDFLAGS="-framework UniformTypeIdentifiers"
-          fi
-          mkdir -p dist
-          go build -trimpath -tags "${{ matrix.tags }}" \
-            -ldflags "$ldflags" \
-            -o "dist/${BINARY}${ext}" .
-
-      - name: Package
-        shell: bash
-        run: |
-          name="${BINARY}-${GITHUB_REF_NAME}-${GOOS}-${GOARCH}"
-          mkdir -p "pkg/${BINARY}"
-          cp dist/"${BINARY}"* "pkg/${BINARY}/"
-          cp README.md "pkg/${BINARY}/"
-          if [ "$GOOS" = "windows" ]; then
-            (cd pkg && zip -q -r "../dist/${name}.zip" "${BINARY}")
-          else
-            (cd pkg && tar -czf "../dist/${name}.tar.gz" "${BINARY}")
-          fi
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.goos }}-${{ matrix.goarch }}
-          path: dist/*
-          if-no-files-found: error
+          goos: ${{ matrix.goos }}
+          goarch: ${{ matrix.goarch }}
+          tags: ${{ matrix.tags }}
+          cgo: ${{ matrix.cgo }}
+          cc: ${{ matrix.cc }}
 
   release:
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    if: >-
+      always() &&
+      needs.test.result == 'success' &&
+      needs.build.result == 'success' &&
+      startsWith(github.ref, 'refs/tags/')
+    needs: [test, build, build-darwin]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
