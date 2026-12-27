@@ -332,6 +332,15 @@ func TestOrchestratorStartedCardIsWatchedAndPinged(t *testing.T) {
 		}
 		waitUntil(t, 5*time.Second, func() bool { return watcherReplied(i, child, "Coordinating follow-up.") })
 	}
+
+	// Replies landing doesn't mean the runs are done: the run loops keep
+	// saving (assistant message, status teardown) after the last part is
+	// written — wait for both sessions to go idle so t.TempDir's RemoveAll
+	// doesn't race those writes (flaky "directory not empty").
+	waitUntil(t, 5*time.Second, func() bool { return !i.statusBusy(orch.ID) })
+	if childID, _ := res.Metadata["sessionID"].(string); childID != "" {
+		waitUntil(t, 5*time.Second, func() bool { return !i.statusBusy(childID) })
+	}
 }
 
 // hasUserText reports whether the session has a user message whose text

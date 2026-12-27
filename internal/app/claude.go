@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -162,18 +163,27 @@ func (i *Instance) runClaudeTurn(
 	// env is inherited (nil Env means the parent's environment), so the
 	// user's claude login, proxies and ANTHROPIC_* settings apply
 	cmd.Stdin = strings.NewReader(prompt)
-	stdout, err := cmd.StdoutPipe()
+	// A plain pipe we own, not StdoutPipe: Wait() closes a StdoutPipe once
+	// the child exits, and Wait runs concurrently (below) — a large final
+	// burst of output could then be dropped mid-read and the result line
+	// lost. Nothing closes the read end but us, after the read loop.
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		return fail("claude CLI: " + err.Error())
 	}
+	cmd.Stdout = stdoutW
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 
 	// own process group so abort kills the CLI and everything it spawned
 	tool.SetPgroup(cmd)
 	if err := cmd.Start(); err != nil {
+		stdoutR.Close()
+		stdoutW.Close()
 		return fail("claude CLI: " + err.Error())
 	}
+	// drop our write end so the reader below sees EOF when the CLI exits
+	stdoutW.Close()
 
 	// cancel kills the whole process group
 	done := make(chan error, 1)
@@ -189,7 +199,7 @@ func (i *Instance) runClaudeTurn(
 		tools:    map[string]*session.Part{},
 		openText: map[int]*session.Part{},
 	}
-	sc := bufio.NewReader(stdout)
+	sc := bufio.NewReader(stdoutR)
 	for {
 		line, rerr := sc.ReadString('\n')
 		if line != "" {
@@ -199,6 +209,7 @@ func (i *Instance) runClaudeTurn(
 			break
 		}
 	}
+	stdoutR.Close()
 	st.closeOpen()
 	exitErr := <-done
 

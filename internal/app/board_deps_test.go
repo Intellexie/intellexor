@@ -379,6 +379,12 @@ func TestApproveAndRejectReviewCard(t *testing.T) {
 		t.Fatal("rejected card's session was not prompted with the findings")
 	}
 
+	// The reject prompt runs in a background goroutine that keeps writing to
+	// the data dir after the user text lands (assistant save, status
+	// teardown) — wait for it to go idle so t.TempDir's RemoveAll doesn't
+	// race those writes ("directory not empty").
+	waitUntil(t, 5*time.Second, func() bool { return !i.statusBusy(s.ID) })
+
 	// resolving a missing card is an error
 	if _, err := ApproveCard(i, projectID, "404"); err == nil {
 		t.Fatal("approving a missing card must fail")
