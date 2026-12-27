@@ -197,6 +197,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           cd dist
-          sha256sum ./*.tar.gz ./*.zip >> SHA256SUMS-darwin.txt
+          # darwin ships .tar.gz only — don't glob for .zip here
+          sha256sum ./*.tar.gz >> SHA256SUMS-darwin.txt
           gh release upload "${GITHUB_REF_NAME}" \
-            ./*.tar.gz ./*.zip SHA256SUMS-darwin.txt --clobber
+            ./*.tar.gz SHA256SUMS-darwin.txt --clobber
