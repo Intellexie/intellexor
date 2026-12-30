@@ -336,6 +336,7 @@ const ICONS = {
   trash: svg('<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/>', 12),
   unlink: svg('<path d="M8.5 7H7a5 5 0 0 0-1.9 9.6"/><path d="M15.5 17H17a5 5 0 0 0 1.9-9.6"/><path d="M4 4l16 16"/>', 12),
   burger: svg('<path d="M4 6h16M4 12h16M4 18h16"/>', 14),
+  retry: svg('<path d="M21 12a9 9 0 1 1-6.219-8.56"/><path d="M21 3v6h-6"/>', 14),
 };
 
 /* ============================== tab progress ============================== */
@@ -4033,9 +4034,35 @@ function renderAssistantMessage(info, parts, sid) {
     if (node) { block.appendChild(node); hasVisible = true; }
   }
   if (info.error) {
-    const card = el("div", "assistant-block");
-    card.appendChild(el("div", "err-card", esc(info.error.data && info.error.data.message || "Error")));
-    block.appendChild(card);
+    const store = msgStore(target);
+    const canRetry = info.error.name !== "MessageAbortedError" &&
+      store.order[store.order.length - 1] === info.id && !isBusy(target);
+    if (canRetry) {
+      const card = el("div", "assistant-block");
+      const errRow = el("div", "err-card");
+      errRow.appendChild(el("span", "err-msg", esc(info.error.data && info.error.data.message || "Error")));
+      const retryBtn = el("button", "err-retry", ICONS.retry + " Retry");
+      retryBtn.title = "Retry this failed turn using the original message and attachments";
+      retryBtn.onclick = async (e) => {
+        e.stopPropagation();
+        if (!target) return;
+        retryBtn.disabled = true;
+        retryBtn.textContent = "Retrying…";
+        try {
+          await post(`/session/${target}/retry`, { messageID: info.id });
+          toast("Retrying last message…");
+        } catch (err) {
+          toast(err.message || String(err), true);
+          retryBtn.disabled = false;
+          retryBtn.innerHTML = ICONS.retry + " Retry";
+        }
+      };
+      errRow.appendChild(retryBtn);
+      card.appendChild(errRow);
+      block.appendChild(card);
+    } else {
+      block.appendChild(el("div", "err-card", esc(info.error.data && info.error.data.message || "Error")));
+    }
     hasVisible = true;
   }
   const meta = el("div", "assistant-meta");

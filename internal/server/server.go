@@ -25,6 +25,7 @@ type Server struct {
 
 	mu        sync.Mutex
 	instances map[string]*app.Instance
+	creating  map[string]chan struct{}
 	gsubs     map[chan globalEvent]struct{}
 }
 
@@ -89,7 +90,7 @@ func (s *Server) OnEvent(fn func(directory string, ev any)) func() {
 
 func New(defaultDir string, version string) *Server {
 	abs, _ := filepath.Abs(defaultDir)
-	return &Server{DefaultDir: abs, Version: version, instances: map[string]*app.Instance{}}
+	return &Server{DefaultDir: abs, Version: version, instances: map[string]*app.Instance{}, creating: map[string]chan struct{}{}}
 }
 
 func (s *Server) Instance(dir string) *app.Instance {
@@ -101,17 +102,38 @@ func (s *Server) Instance(dir string) *app.Instance {
 		abs = dir
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if i, ok := s.instances[abs]; ok {
+	for {
+		if i := s.instances[abs]; i != nil {
+			s.mu.Unlock()
+			return i
+		}
+		if ready, ok := s.creating[abs]; ok {
+			s.mu.Unlock()
+			<-ready
+			s.mu.Lock()
+			continue
+		}
+		// Reserve the directory before constructing the instance. app.New
+		// registers globally and can publish through callbacks; doing that
+		// while holding s.mu can deadlock against a publisher that holds the
+		// app registry lock and waits for s.mu in broadcastGlobal.
+		ready := make(chan struct{})
+		s.creating[abs] = ready
+		s.mu.Unlock()
+
+		i := app.New(abs)
+		instanceDir := abs
+		i.Hub.AddMirror(func(ev bus.Event) {
+			s.broadcastGlobal(instanceDir, ev)
+		})
+
+		s.mu.Lock()
+		s.instances[abs] = i
+		delete(s.creating, abs)
+		close(ready)
+		s.mu.Unlock()
 		return i
 	}
-	i := app.New(abs)
-	instanceDir := abs
-	i.Hub.AddMirror(func(ev bus.Event) {
-		s.broadcastGlobal(instanceDir, ev)
-	})
-	s.instances[abs] = i
-	return i
 }
 
 // ---- auth (opencode semantics: enforced only when a password is set) ----

@@ -52,14 +52,13 @@ func historyFrom(msgs []session.WithParts) []provider.Msg {
 			if info.Error != nil && info.Error.Name == "MessageAbortedError" {
 				continue
 			}
-			// A failed assistant turn with no tool results (mid-stream
-			// connection reset, truncated SSE) must not be replayed: the next
-			// request has to end with the last user message or tool output so
-			// the model redoes the turn, not with a half-dead assistant
-			// message it would try to continue. Turns that did complete tool
-			// calls keep their tool_use/tool_result pairs — only the dangling
-			// text of a tool-less failure is dropped.
-			if info.Error != nil && info.Error.Name == "APIError" && !hasToolResult(m.Parts) {
+			// A failed assistant attempt's partial text/reasoning must not be
+			// replayed: it was cut off and the replacement step will produce a
+			// fresh answer. Completed tool calls are different — their
+			// tool_use/tool_result pairs are saved work and must be retained so
+			// the next step resumes from them without executing the tools again.
+			failed := info.Error != nil
+			if failed && !hasToolResult(m.Parts) {
 				continue
 			}
 			var blocks []provider.ContentBlock
@@ -67,9 +66,10 @@ func historyFrom(msgs []session.WithParts) []provider.Msg {
 			for _, p := range m.Parts {
 				switch p.Type {
 				case "text":
-					if !p.Synthetic && strings.TrimSpace(p.Text) != "" && !p.Ignored {
-						blocks = append(blocks, provider.ContentBlock{Type: "text", Text: p.Text})
+					if failed || p.Synthetic || p.Ignored || strings.TrimSpace(p.Text) == "" {
+						continue
 					}
+					blocks = append(blocks, provider.ContentBlock{Type: "text", Text: p.Text})
 				case "tool":
 					if p.State == nil {
 						continue

@@ -83,12 +83,13 @@ func sweepAlarms(i *Instance, projectID string, now int64) {
 func (i *Instance) publishAlarmUpdate() {
 	pid := store.ProjectID(i.Directory)
 	instMu.Lock()
-	for _, w := range instReg {
+	watchers := append([]*Instance(nil), instReg...)
+	instMu.Unlock()
+	for _, w := range watchers {
 		if store.ProjectID(w.Directory) == pid {
 			w.Hub.Publish("alarm.updated", map[string]any{"directory": w.Directory})
 		}
 	}
-	instMu.Unlock()
 }
 
 // PublishAlarmUpdate is the exported hook for HTTP handlers that mutate

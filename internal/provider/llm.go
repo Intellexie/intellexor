@@ -131,6 +131,12 @@ func (h *httpError) Error() string {
 }
 
 func isRetryable(status int) bool {
+	// status 0 means a transport-level failure (connection refused, DNS
+	// failure, timeout, reset) — no HTTP response was ever received. These
+	// are always retryable: the endpoint may just be temporarily down.
+	if status == 0 {
+		return true
+	}
 	return status == 408 || status == 409 || status == 429 || status >= 500
 }
 
@@ -139,6 +145,18 @@ func toStreamError(err error) *StreamError {
 		return se
 	}
 	if he, ok := err.(*httpError); ok {
+		if he.status == 0 {
+			// transport-level failure — no HTTP response was received.
+			// The body is the raw Go net error (e.g. "dial tcp ...:
+			// connect: connection refused"). Present it without the
+			// confusing "status 0" prefix.
+			return &StreamError{
+				Message:      "Connection failed: " + truncate(he.body, 500),
+				StatusCode:   0,
+				IsRetryable:  true,
+				ResponseBody: truncate(he.body, 2000),
+			}
+		}
 		return &StreamError{
 			Message:      fmt.Sprintf("Unexpected error, request failed with status %d: %s", he.status, truncate(he.body, 500)),
 			StatusCode:   he.status,

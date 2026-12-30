@@ -58,6 +58,9 @@ type PromptInput struct {
 	System    string            `json:"system,omitempty"`
 	Variant   string            `json:"variant,omitempty"`
 	Parts     []json.RawMessage `json:"parts"`
+	// ResumeUserID continues an existing user turn instead of storing a new
+	// one. It is used by manual retry; ordinary prompts leave it empty.
+	ResumeUserID string `json:"-"`
 	// UserPick marks Model/Variant as an explicit composer selection: the
 	// pick updates the global last-selected model. Server-injected prompts
 	// (board cards, cron runs, alarm wake-ups, subagents) leave it false so

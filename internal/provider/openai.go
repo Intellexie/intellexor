@@ -313,7 +313,9 @@ func (c *Client) streamOpenAI(ctx context.Context, req Request) (<-chan StreamEv
 		}
 		closeText()
 		closeReasoning()
-		emitToolCalls()
+		// A truncated or failed response is not a valid tool-call response.
+		// Report the transport failure before emitting buffered calls: running
+		// them and then retrying the step would repeat their side effects.
 		if err != nil && ctx.Err() == nil {
 			out <- StreamEvent{Type: "error", Err: toStreamError(err)}
 			return
@@ -330,6 +332,7 @@ func (c *Client) streamOpenAI(ctx context.Context, req Request) (<-chan StreamEv
 			}}
 			return
 		}
+		emitToolCalls()
 		u := usage
 		out <- StreamEvent{Type: "finish", Finish: finish, Usage: &u}
 	}()

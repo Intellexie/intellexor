@@ -357,6 +357,29 @@ func (s *Server) sessionPromptAsync(w http.ResponseWriter, r *http.Request) *api
 	return nil
 }
 
+// sessionRetry resumes the failed assistant turn identified by messageID.
+// The original user message and its parts are reused, not saved again.
+func (s *Server) sessionRetry(w http.ResponseWriter, r *http.Request) *apiError {
+	in, sess, err := s.resolveSession(r, r.PathValue("sessionID"))
+	if err != nil {
+		return err
+	}
+	var body struct {
+		MessageID string `json:"messageID"`
+	}
+	if e := decodeBody(r, &body); e != nil {
+		return e
+	}
+	if body.MessageID == "" {
+		return badRequest("messageID is required")
+	}
+	if err := in.RetryAsync(sess, body.MessageID); err != nil {
+		return badRequest(err.Error())
+	}
+	w.WriteHeader(204)
+	return nil
+}
+
 func (s *Server) sessionShell(w http.ResponseWriter, r *http.Request) *apiError {
 	in, sess, err := s.resolveSession(r, r.PathValue("sessionID"))
 	if err != nil {

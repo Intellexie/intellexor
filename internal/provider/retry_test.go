@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -221,5 +222,74 @@ func TestStreamNoRetryAfterPartialOutput(t *testing.T) {
 	}
 	if text != "partial " {
 		t.Fatalf("expected partial text to be forwarded, got %q", text)
+	}
+}
+
+// A transport-level failure (connection refused, DNS failure — no HTTP
+// response at all, surfaced as httpError{status: 0}) must be retryable.
+// Before the fix, isRetryable(0) returned false and the stream gave up
+// immediately instead of waiting for the endpoint to come back.
+func TestStreamRetriesConnectionRefused(t *testing.T) {
+	SetRetryBackoffForTest(time.Millisecond, 2*time.Millisecond)
+	defer SetRetryBackoffForTest(5*time.Second, 10*time.Minute)
+
+	// point at a port that is guaranteed closed, then start a real server
+	// on it partway through — simulating an endpoint that comes back up
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	ln.Close() // now nothing is listening — connections will be refused
+
+	var calls int32
+	go func() {
+		// let a few attempts fail first, then bring the server up
+		time.Sleep(50 * time.Millisecond)
+		ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&calls, 1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"back up\"},\"finish_reason\":\"stop\"}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			return
+		}
+		ts.Listener = l
+		ts.Start()
+		defer ts.Close()
+		time.Sleep(5 * time.Second)
+	}()
+
+	c := &Client{Resolved: &Resolved{ID: "test", Protocol: "openai", BaseURL: "http://" + addr}}
+	var retries []int
+	ch, err := c.Stream(context.Background(), Request{Model: "m"}, func(attempt int, serr *StreamError, next time.Time) {
+		retries = append(retries, attempt)
+		if !serr.IsRetryable {
+			t.Errorf("retry %d: connection-refused must be retryable, got %q", attempt, serr.Message)
+		}
+	})
+	if err != nil {
+		t.Fatalf("Stream returned error: %v", err)
+	}
+
+	var text string
+	for ev := range ch {
+		switch ev.Type {
+		case "text-delta":
+			text += ev.Text
+		case "error":
+			t.Fatalf("stream gave up on connection-refused: %s", ev.Err.Message)
+		}
+	}
+	if text != "back up" {
+		t.Errorf("expected recovery text %q, got %q", "back up", text)
+	}
+	if len(retries) == 0 {
+		t.Error("expected at least one retry before the endpoint came back")
+	}
+	if calls == 0 {
+		t.Error("server never received a request after coming up")
 	}
 }

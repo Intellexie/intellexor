@@ -78,6 +78,7 @@ func (s *Server) Handler() http.Handler {
 	handle("DELETE /session/{sessionID}/message/{messageID}/part/{partID}", s.deleteSessionPart)
 	handle("POST /session/{sessionID}/message", s.sessionMessage)
 	handle("POST /session/{sessionID}/prompt_async", s.sessionPromptAsync)
+	handle("POST /session/{sessionID}/retry", s.sessionRetry)
 	handle("POST /session/{sessionID}/abort", s.abortSession)
 	handle("POST /session/{sessionID}/shell", s.sessionShell)
 	handle("POST /session/{sessionID}/command", s.sessionCommand)

@@ -39,6 +39,113 @@ func (i *Instance) Prompt(s *session.Session, in PromptInput) (session.WithParts
 	return i.PromptCtx(context.Background(), s, in)
 }
 
+// Retry resumes the turn that ended in failedID without saving the user's
+// message again. A failed attempt with completed tools is retained so the new
+// step resumes from those results; otherwise it is replaced. Text, attachments,
+// agent, model and thinking effort are preserved. Only the latest visible
+// message can be retried: retrying an older failure would discard newer turns.
+func (i *Instance) Retry(s *session.Session, failedID string) (session.WithParts, error) {
+	wp, err := i.startRetry(s, failedID)
+	if err != nil {
+		return session.WithParts{}, err
+	}
+	return wp()
+}
+
+// RetryAsync validates and starts a manual retry before returning, then runs
+// it in the background. Marking the session busy during the handoff closes the
+// gap between HTTP validation and the background run, so another prompt cannot
+// slip in after the endpoint has returned 204.
+func (i *Instance) RetryAsync(s *session.Session, failedID string) error {
+	wp, err := i.startRetry(s, failedID)
+	if err != nil {
+		return err
+	}
+	go func() { _, _ = wp() }()
+	return nil
+}
+
+// startRetry validates and prepares a retry while holding the session lock.
+// The returned function executes the prepared run and releases the lock.
+func (i *Instance) startRetry(s *session.Session, failedID string) (func() (session.WithParts, error), error) {
+	l := i.lock(s.ID)
+	l.Lock()
+
+	userMsg, failedParts, err := i.validateRetryLocked(s, failedID)
+	if err != nil {
+		l.Unlock()
+		return nil, err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	i.setCancel(s.ID, cancel)
+	// Claim the session before releasing its lock. runLoop's busy status is
+	// idempotent; this also makes the retry visible to Stop immediately.
+	i.SetStatus(s.ID, StatusInfo{"type": "busy"})
+
+	in := PromptInput{
+		MessageID:    userMsg.ID,
+		ResumeUserID: userMsg.ID,
+		Agent:        userMsg.Agent,
+		System:       userMsg.System,
+		Tools:        userMsg.Tools,
+		Format:       userMsg.Format,
+		Variant:      userMsg.Model.Variant,
+	}
+	if userMsg.Model.ProviderID != "" && userMsg.Model.ModelID != "" {
+		in.Model = &ModelSel{ProviderID: userMsg.Model.ProviderID, ModelID: userMsg.Model.ModelID}
+	}
+	// If the failed attempt completed tools, keep it: its tool_use/tool_result
+	// pairs are the saved state the next step resumes from. Deleting it would
+	// lose that work and could make the model repeat the tools. Otherwise the
+	// failed attempt is replaced so its partial output is not replayed.
+	if !hasToolResult(failedParts) {
+		if err := i.Mgr.DeleteMessage(s, failedID); err != nil {
+			cancel()
+			i.clearCancel(s.ID)
+			i.SetStatus(s.ID, StatusInfo{"type": "idle"})
+			l.Unlock()
+			return nil, err
+		}
+		i.Hub.Publish("message.removed", map[string]any{"sessionID": s.ID, "messageID": failedID})
+	}
+
+	return func() (session.WithParts, error) {
+		defer l.Unlock()
+		defer func() {
+			cancel()
+			i.clearCancel(s.ID)
+		}()
+		return i.runLoop(ctx, s, in)
+	}, nil
+}
+
+// validateRetryLocked returns the original user message and the failed
+// attempt's parts. The caller must hold the session lock.
+func (i *Instance) validateRetryLocked(s *session.Session, failedID string) (session.UserMessage, []session.Part, error) {
+	if i.statusBusy(s.ID) {
+		return session.UserMessage{}, nil, errors.New("session is already running")
+	}
+	i.refresh(s)
+	msgs, err := i.Mgr.LoadMessages(s)
+	if err != nil {
+		return session.UserMessage{}, nil, err
+	}
+	if len(msgs) == 0 || messageIDOf(msgs[len(msgs)-1].Info) != failedID {
+		return session.UserMessage{}, nil, errors.New("only the latest failed message can be retried")
+	}
+	failed, ok := msgs[len(msgs)-1].Info.(session.AssistantMessage)
+	if !ok || failed.Error == nil || failed.Error.Name == "MessageAbortedError" {
+		return session.UserMessage{}, nil, errors.New("message is not a failed assistant turn")
+	}
+	for j := len(msgs) - 2; j >= 0; j-- {
+		if u, ok := msgs[j].Info.(session.UserMessage); ok && u.ID == failed.ParentID {
+			return u, msgs[len(msgs)-1].Parts, nil
+		}
+	}
+	return session.UserMessage{}, nil, errors.New("the user message for this turn was not found")
+}
+
 func (i *Instance) PromptCtx(parent context.Context, s *session.Session, in PromptInput) (session.WithParts, error) {
 	l := i.lock(s.ID)
 	l.Lock()
@@ -112,25 +219,43 @@ func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInp
 		// chat and the orchestrator stayed silent" report). Persist the user
 		// turn plus an assistant message carrying the error: every open
 		// timeline (main and board chat) renders the error card via
-		// message.updated, and session.error dots the sidebar row.
-		userMsg := session.UserMessage{
-			ID:        in.MessageID,
-			SessionID: s.ID,
-			Role:      "user",
-			Time:      session.UserMsgTime{Created: util.Now()},
-			Agent:     agentName,
-			Format:    in.Format,
-			System:    in.System,
-			Tools:     in.Tools,
+		// message.updated, and session.error dots the sidebar row. A manual
+		// retry already has its user turn and must not save it again.
+		var userMsg session.UserMessage
+		if in.ResumeUserID != "" {
+			msgs, err := i.Mgr.LoadMessages(s)
+			if err != nil {
+				return session.WithParts{}, err
+			}
+			for _, m := range msgs {
+				if u, ok := m.Info.(session.UserMessage); ok && u.ID == in.ResumeUserID {
+					userMsg = u
+					break
+				}
+			}
+			if userMsg.ID == "" {
+				return session.WithParts{}, errors.New("user message to resume was not found")
+			}
+		} else {
+			userMsg = session.UserMessage{
+				ID:        in.MessageID,
+				SessionID: s.ID,
+				Role:      "user",
+				Time:      session.UserMsgTime{Created: util.Now()},
+				Agent:     agentName,
+				Format:    in.Format,
+				System:    in.System,
+				Tools:     in.Tools,
+			}
+			if userMsg.ID == "" {
+				userMsg.ID = util.ID("msg")
+			}
+			if err := i.Mgr.SaveMessage(s, userMsg); err != nil {
+				return session.WithParts{}, rerr
+			}
+			i.Hub.Publish("message.updated", map[string]any{"sessionID": s.ID, "info": userMsg})
+			saveUserParts(i, s, userMsg.ID, in)
 		}
-		if userMsg.ID == "" {
-			userMsg.ID = util.ID("msg")
-		}
-		if err := i.Mgr.SaveMessage(s, userMsg); err != nil {
-			return session.WithParts{}, rerr
-		}
-		i.Hub.Publish("message.updated", map[string]any{"sessionID": s.ID, "info": userMsg})
-		saveUserParts(i, s, userMsg.ID, in)
 
 		asst := session.AssistantMessage{
 			ID:        util.ID("msg"),
@@ -199,36 +324,60 @@ func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInp
 		}
 	}
 
-	// user message
-	userMsg := session.UserMessage{
-		ID:        in.MessageID,
-		SessionID: s.ID,
-		Role:      "user",
-		Time:      session.UserMsgTime{Created: util.Now()},
-		Agent:     agentName,
-		Model:     session.UserModel{ProviderID: resolved.ID, ModelID: model.ID, Variant: variant},
-		Format:    in.Format,
-		System:    in.System,
-		Tools:     in.Tools,
+	// user message: a manual retry resumes the stored turn; an ordinary
+	// prompt creates and publishes a new one.
+	var userMsg session.UserMessage
+	var userParts []session.Part
+	if in.ResumeUserID != "" {
+		msgs, err := i.Mgr.LoadMessages(s)
+		if err != nil {
+			return session.WithParts{}, err
+		}
+		found := false
+		for _, m := range msgs {
+			if u, ok := m.Info.(session.UserMessage); ok && u.ID == in.ResumeUserID {
+				userMsg = u
+				userParts = m.Parts
+				found = true
+				break
+			}
+		}
+		if !found {
+			return session.WithParts{}, errors.New("user message to resume was not found")
+		}
+	} else {
+		userMsg = session.UserMessage{
+			ID:        in.MessageID,
+			SessionID: s.ID,
+			Role:      "user",
+			Time:      session.UserMsgTime{Created: util.Now()},
+			Agent:     agentName,
+			Model:     session.UserModel{ProviderID: resolved.ID, ModelID: model.ID, Variant: variant},
+			Format:    in.Format,
+			System:    in.System,
+			Tools:     in.Tools,
+		}
+		if userMsg.ID == "" {
+			userMsg.ID = util.ID("msg")
+		}
+		if err := i.Mgr.SaveMessage(s, userMsg); err != nil {
+			return session.WithParts{}, err
+		}
+		i.Hub.Publish("message.updated", map[string]any{"sessionID": s.ID, "info": userMsg})
+		userParts = saveUserParts(i, s, userMsg.ID, in)
 	}
-	if userMsg.ID == "" {
-		userMsg.ID = util.ID("msg")
-	}
-	if err := i.Mgr.SaveMessage(s, userMsg); err != nil {
-		return session.WithParts{}, err
-	}
-	i.Hub.Publish("message.updated", map[string]any{"sessionID": s.ID, "info": userMsg})
-
-	userParts := saveUserParts(i, s, userMsg.ID, in)
 
 	// first-message title generation
-	if firstUserMessage(i, s) {
+	if in.ResumeUserID == "" && firstUserMessage(i, s) {
 		go i.generateTitle(s, userParts, resolved, model)
 	}
 
 	// Claude CLI backend: the `claude` binary owns history and auth, so the
 	// turn is a single spawn+resume instead of the HTTP step loop below.
 	if resolved.Protocol == "claude-cli" {
+		if in.ResumeUserID != "" {
+			in.Parts = userPromptParts(userParts)
+		}
 		return i.runClaudeTurn(ctx, s, in, resolved, model, agentName, agent, userMsg, variant)
 	}
 
@@ -426,6 +575,20 @@ func saveUserParts(i *Instance, s *session.Session, msgID string, in PromptInput
 }
 
 // ---- helpers ----
+
+// userPromptParts converts stored user parts back to prompt input for the
+// Claude CLI backend, which reads the prompt text rather than rebuilt history.
+func userPromptParts(parts []session.Part) []json.RawMessage {
+	var out []json.RawMessage
+	for _, p := range parts {
+		pi := partInput{Type: p.Type, Text: p.Text, Mime: p.Mime, URL: p.URL, Filename: p.Filename}
+		raw, err := json.Marshal(pi)
+		if err == nil {
+			out = append(out, raw)
+		}
+	}
+	return out
+}
 
 func resolveModelSel(sel *ModelSel, sm *session.ModelRef) (string, string) {
 	if sel != nil && sel.ProviderID != "" && sel.ModelID != "" {

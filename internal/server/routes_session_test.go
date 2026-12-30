@@ -3,10 +3,14 @@ package server
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Intellexie/intellexor/internal/session"
 	"github.com/Intellexie/intellexor/internal/store"
+	"github.com/Intellexie/intellexor/internal/util"
 )
 
 // GET /session/{id}/message must support lazy-history paging: ?before=<id>
@@ -90,5 +94,57 @@ func TestSessionMessagesBeforeCursor(t *testing.T) {
 	_, code = get("?limit=0&before=msg_3")
 	if code != 400 {
 		t.Fatalf("invalid limit status = %d, want 400", code)
+	}
+}
+
+func TestSessionRetryValidatesRequest(t *testing.T) {
+	t.Setenv("INTELLEXOR_DATA", t.TempDir())
+	store.ResetDataDirForTest()
+	s := New(t.TempDir(), "test")
+	in := s.Instance("")
+	t.Cleanup(func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) && len(in.Statuses()) > 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	sess := &session.Session{ProjectID: projectIDOf(s.DefaultDir), Directory: s.DefaultDir, Title: "retry"}
+	if err := in.Mgr.Create(sess); err != nil {
+		t.Fatal(err)
+	}
+	user := session.UserMessage{ID: util.ID("msg"), SessionID: sess.ID, Role: "user", Agent: "build"}
+	if err := in.Mgr.SaveMessage(sess, user); err != nil {
+		t.Fatal(err)
+	}
+	if err := in.Mgr.SavePart(sess, session.Part{ID: util.ID("prt"), SessionID: sess.ID, MessageID: user.ID, Type: "text", Text: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	failed := session.AssistantMessage{
+		ID: util.ID("msg"), SessionID: sess.ID, Role: "assistant", ParentID: user.ID,
+		Error: session.NewNamedError("APIError", map[string]any{"message": "connection lost"}),
+	}
+	if err := in.Mgr.SaveMessage(sess, failed); err != nil {
+		t.Fatal(err)
+	}
+
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/session/"+sess.ID+"/retry", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := post(`{}`); rec.Code != 400 || !strings.Contains(rec.Body.String(), "messageID is required") {
+		t.Fatalf("missing messageID: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := post(`{"messageID":"msg_stale"}`); rec.Code != 400 || !strings.Contains(rec.Body.String(), "only the latest") {
+		t.Fatalf("stale messageID: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// A valid request is accepted asynchronously. Provider resolution fails in
+	// this bare test instance, but that happens after the 204 and must not
+	// change the request contract.
+	if rec := post(`{"messageID":` + strconv.Quote(failed.ID) + `}`); rec.Code != 204 {
+		t.Fatalf("valid retry: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 }

@@ -322,6 +322,12 @@ Same body as 3.13. **204 No Content**, empty body. Progress arrives via SSE (`me
 ### 3.15 `POST /session/{sessionID}/abort`
 Cancels the run and rejects pending permissions with reason `"Aborted"`. **200**: `true`.
 
+### 3.15a `POST /session/{sessionID}/retry` — retry a failed turn
+
+Body: `{ "messageID": "msg_..." }` (required — the failed assistant message, not the user message). **204 No Content**; progress arrives via SSE. **400** for a missing/unknown ID, a stale error card, an already-running session, or an aborted or successful message.
+
+Retries only the latest visible failed assistant attempt in the addressed session. This works in top-level and subagent sessions: for a subagent, only that child session is retried; the parent is not resumed, modified, or notified. The original user message, text, attachments, agent, model and thinking variant are preserved and the user message is not duplicated. A failed attempt without tool results is replaced so its partial output is not replayed. If it already completed tools, that attempt is retained and the next step resumes from its saved `tool_use`/`tool_result` pairs without executing those tools again; failed partial text is excluded from provider history. The web UI shows **Retry** on eligible latest error cards, including the subagent read-only view.
+
 ### 3.16 `GET /session/status`
 Query: `?directory=`. **200**: `map[sessionID] → StatusInfo` — only *busy* sessions (`{}` when all idle). `StatusInfo` shapes: `{"type":"busy"}`, `{"type":"retry","attempt":1,"message":"...","next":<ms>}`, `{"type":"compact"}`.
 
@@ -465,7 +471,7 @@ Semantics:
 - Moving a card to **`done`** prompts all `watchers` (on behalf of the user) and triggers the dependency flow.
 - `sessionID` can only be set while the card is waiting (`planning`/`open`); setting a new value **replaces** any link the card still carries (a previous run that was moved back), and `""` clears it. `startAt` can only be set while waiting and unowned (`0` clears). `link` targets must exist, not be self, and be waiting; `blockedBy` entries must exist and not be self.
 - **Live status**: the server keeps `status`/`statusText`/`startedAt`/`cost`/`tokens` in sync with the card's session — `running` while the session works, `waiting` when a question or permission is pending (needs attention), `blocked` after a non-retryable provider failure (with the error in `statusText`), `idle` otherwise. Status changes ride on `board.updated` broadcasts.
-- **Failure handling**: retryable provider errors (429/5xx, mid-stream resets, stalls) are retried forever on an exponential backoff (5s doubling, capped at 10 min) until the endpoint recovers or the session is aborted — the card stays `running` with `retry` status events. Only non-retryable errors (4xx, bad request) mark the card `blocked` with the error. There is no model fallback: the card runs the model it is configured with.
+- **Failure handling**: retryable provider errors (429/5xx, transport failures such as connection refused/DNS errors, mid-stream resets, stalls) are retried forever on an exponential backoff (5s doubling, capped at 10 min) until the endpoint recovers or the session is aborted — the card stays `running` with `retry` status events. Only non-retryable errors (4xx, bad request) mark the card `blocked` with the error. There is no model fallback: the card runs the model it is configured with.
 - Deleting a card clears links and `blockedBy` entries pointing at it.
 
 ### 5.2 Endpoints
@@ -978,6 +984,7 @@ The server **never** sends `fs/*` or `terminal/*` requests.
 | `GET /session/{id}/message` | messages + parts (`?limit=`, `?limit=&before=` for lazy history) |
 | `POST /session/{id}/message` | blocking prompt |
 | `POST /session/{id}/prompt_async` | async prompt (204) |
+| `POST /session/{id}/retry` | retry latest failed turn by assistant `messageID` (204) |
 | `DELETE /session/{id}/message/{mid}[/part/{pid}]` | delete message / part |
 | `POST /session/{id}/abort` | stop the run |
 | `POST /session/{id}/shell` | `!` command |
@@ -1086,7 +1093,7 @@ The composer is the heart of the app. Requirements:
 - **Lazy history:** scrolling to the top fetches older pages with `GET /session/{id}/message?limit=100&before=<oldestLoadedID>` and prepends them (re-anchor the scroll position to the previously-topmost message). An empty page = start of conversation; show a "Start of conversation" divider and stop fetching. The display cap grows by one page per fetch so streamed tail messages cannot evict loaded history.
 - **Render from events** (§11.3): `message.updated` (new message), `message.part.delta` (stream text — throttle re-renders to ~120ms), `message.part.updated` (authoritative parts; patch in place when possible), `message.removed`, `session.status`, `session.idle`, `session.error`.
 - **User messages:** plain-text bubble (escaped, *not* markdown), attachment chips (image thumbnails), hover-revealed meta (agent · model, time), **Copy** button, and **Revert** button → `POST /session/{id}/revert {messageID}` (puts the message text back into the composer and reloads). When `sess.revert` is set, show a **revert banner** with Restore → `POST /session/{id}/unrevert`.
-- **Assistant messages:** markdown rendering (GFM, `breaks: true`) **sanitized with DOMPurify**; fenced code blocks get a copy button; links open in new tabs (`rel="noopener"`). A **Fork** button → `POST /session/{id}/fork {messageID}` → navigate to the cloned session. On error, an error card. Completed messages show a meta line (agent · model · duration).
+- **Assistant messages:** markdown rendering (GFM, `breaks: true`) **sanitized with DOMPurify**; fenced code blocks get a copy button; links open in new tabs (`rel="noopener"`). A **Fork** button → `POST /session/{id}/fork {messageID}` → navigate to the cloned session. On error, an error card; the latest eligible failed turn also has **Retry** → `POST /session/{id}/retry {messageID}` (§3.15a). Completed messages show a meta line (agent · model · duration).
 - **Part types to render** (§2.3):
   - `text` — markdown bubble; skip `synthetic`/`ignored`/empty parts.
   - `reasoning` — collapsible "🧠 Thinking [N chars]" row, collapsed by default; open/closed state must survive re-renders; live char count while streaming.
