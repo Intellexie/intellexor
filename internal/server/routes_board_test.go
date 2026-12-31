@@ -166,6 +166,53 @@ func TestStartCardRoutePromptsFullTask(t *testing.T) {
 	}
 }
 
+func TestBoardCardVariantRoutes(t *testing.T) {
+	t.Setenv("INTELLEXOR_DATA", t.TempDir())
+	store.ResetDataDirForTest()
+
+	ts := httptest.NewServer(New(t.TempDir(), "test").Handler())
+	t.Cleanup(ts.Close)
+
+	code, body := doReq(t, "POST", ts.URL+"/board/card", `{"title":"Thinking","variant":"high"}`)
+	if code != 200 {
+		t.Fatalf("POST /board/card: status %d: %s", code, body)
+	}
+	var card struct {
+		ID      string `json:"id"`
+		Variant string `json:"variant"`
+	}
+	if err := json.Unmarshal(body, &card); err != nil {
+		t.Fatal(err)
+	}
+	if card.Variant != "high" {
+		t.Fatalf("created variant = %q, want high", card.Variant)
+	}
+
+	code, body = doReq(t, "PATCH", ts.URL+"/board/card/"+card.ID, `{"variant":"low"}`)
+	if code != 200 {
+		t.Fatalf("PATCH /board/card: status %d: %s", code, body)
+	}
+	if err := json.Unmarshal(body, &card); err != nil {
+		t.Fatal(err)
+	}
+	if card.Variant != "low" {
+		t.Fatalf("updated variant = %q, want low", card.Variant)
+	}
+
+	// Explicit empty clears the override back to the provider default.
+	code, body = doReq(t, "PATCH", ts.URL+"/board/card/"+card.ID, `{"variant":""}`)
+	if code != 200 {
+		t.Fatalf("PATCH clear variant: status %d: %s", code, body)
+	}
+	var cleared map[string]json.RawMessage
+	if err := json.Unmarshal(body, &cleared); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := cleared["variant"]; present {
+		t.Fatalf("cleared variant should be omitted, body: %s", body)
+	}
+}
+
 // The web UI's edit modal always sends title together with the richer
 // fields (agent/model/description/criteria), so PATCH must apply the
 // title in that branch too — not silently drop it (regression: the

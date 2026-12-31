@@ -5309,7 +5309,7 @@ function openAddCardModal() {
     modal.appendChild(critField);
 
     // agent/model: the composer's pickers, bound to the new card
-    const am = buildCardAgentModelRow("", "");
+    const am = buildCardAgentModelRow("", "", undefined);
     modal.appendChild(am.row);
 
     // waiting column to create the card in: planning (not ready yet) or
@@ -6363,12 +6363,16 @@ function hotLinkLines(id) {
 // Edit dialog: title and column, pre-filled with the card's current values.
 // The title is a multiline textarea (Enter saves, Ctrl+Enter a newline) so
 // multiline card titles stay editable.
-// Agent/model picker row for the card modals: the same c-select buttons and
-// popovers the composer uses, bound to local card values instead of the
-// workspace state. Returns the row plus a getter for the chosen values.
-function buildCardAgentModelRow(initAgent, initModel) {
+// Agent/model/thinking pickers for the card modals: the same c-select buttons
+// and popovers the composer uses, bound to local card values instead of the
+// workspace state. Returns the row plus a getter for the chosen values. An
+// untouched variant stays empty: standalone cards use the provider default,
+// while the agent board tool can inherit its creating session's level.
+function buildCardAgentModelRow(initAgent, initModel, initVariant) {
   let agent = initAgent || "";
   let model = initModel || "";
+  let variant = initVariant || "";
+  let variantSet = initVariant !== undefined;
   const row = el("div", "m-field-row");
 
   const agentField = el("div", "m-field");
@@ -6404,8 +6408,35 @@ function buildCardAgentModelRow(initAgent, initModel) {
   renderModel();
   modelField.appendChild(modelBtn);
 
-  row.append(agentField, modelField);
-  return { row, get: () => ({ agent, model }) };
+  const variantField = el("div", "m-field");
+  variantField.appendChild(el("label", "m-label", "Thinking"));
+  const variantBtn = el("button", "c-select");
+  variantBtn.title = "Thinking effort this card runs with; Default uses the provider default";
+  const renderVariant = () => {
+    const cur = EFFORT_LEVELS.find((e) => e[0] === variant) || EFFORT_LEVELS[0];
+    variantBtn.innerHTML = `<span class="name">${esc(cur[1])}</span>${ICONS.chev}`;
+  };
+  variantBtn.onclick = (e) => {
+    e.stopPropagation();
+    const pop = el("div", "popover");
+    for (const [val, label] of EFFORT_LEVELS) {
+      const item = el("button", "p-item" + (variant === val ? " on" : ""));
+      item.innerHTML = `<span>${label}</span>`;
+      item.onclick = () => {
+        variant = val;
+        variantSet = true;
+        renderVariant();
+        closePopovers();
+      };
+      pop.appendChild(item);
+    }
+    openPopover(variantBtn, pop);
+  };
+  renderVariant();
+  variantField.appendChild(variantBtn);
+
+  row.append(agentField, modelField, variantField);
+  return { row, get: () => ({ agent, model, ...(variantSet ? { variant } : {}) }) };
 }
 
 // "provider/model" -> {providerID, modelID} (model IDs may contain slashes).
@@ -6451,7 +6482,7 @@ function openEditCardModal(c) {
     modal.appendChild(critField);
 
     // agent/model: the composer's pickers, bound to the card
-    const am = buildCardAgentModelRow(c.agent, c.model);
+    const am = buildCardAgentModelRow(c.agent, c.model, c.variant);
     modal.appendChild(am.row);
 
     // attachments: chips with remove, plus an attach button in the actions

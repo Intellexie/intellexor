@@ -86,6 +86,53 @@ func TestBoardToolSchedule(t *testing.T) {
 	}
 }
 
+func TestBoardToolCardVariantInheritance(t *testing.T) {
+	os.Setenv("INTELLEXOR_DATA", t.TempDir())
+	store.ResetDataDirForTest()
+
+	bt := BoardTool{}
+	ctx := &Ctx{Directory: t.TempDir(), Variant: "high"}
+	projectID := store.ProjectID(ctx.Directory)
+
+	// Omitted inherits the creating session's active thinking level.
+	res, err := bt.Run(ctx, json.RawMessage(`{"action":"add","title":"Inherited"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inherited := res.Metadata["card"].(board.Card)
+	if inherited.Variant != "high" {
+		t.Fatalf("inherited variant = %q, want high", inherited.Variant)
+	}
+
+	// An explicit value wins over the session, including explicit default.
+	res, err = bt.Run(ctx, json.RawMessage(`{"action":"add","title":"Explicit","variant":"low"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := res.Metadata["card"].(board.Card).Variant; got != "low" {
+		t.Fatalf("explicit variant = %q, want low", got)
+	}
+	res, err = bt.Run(ctx, json.RawMessage(`{"action":"add","title":"Default","variant":""}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := res.Metadata["card"].(board.Card).Variant; got != "" {
+		t.Fatalf("explicit default variant = %q, want empty", got)
+	}
+
+	// Editing changes only the variant when that is the sole field passed.
+	if _, err := bt.Run(ctx, json.RawMessage(`{"action":"edit","card":"`+inherited.ID+`","variant":"minimal"}`)); err != nil {
+		t.Fatal(err)
+	}
+	cards, err := board.Get(projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cards[0].Variant != "minimal" {
+		t.Fatalf("edited variant = %q, want minimal", cards[0].Variant)
+	}
+}
+
 // The edit action changes fields on a card that is still waiting in
 // planning or open; started or finished cards are rejected.
 func TestBoardToolEdit(t *testing.T) {

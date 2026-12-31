@@ -102,10 +102,12 @@ type Attachment struct {
 // running session was isolated into (set on start, cleared on merge).
 //
 // Richer cards: Agent and Model pick the agent/model the card runs with
-// (empty = the defaults); Description and Criteria are sent to the agent
-// alongside the title and shown on the card. Findings holds the review
-// agent's findings (set when the review session finishes); ReviewSessionID
-// links the review session while it inspects the card.
+// (empty = the defaults); Variant is the optional thinking-effort level
+// (empty = provider default). The agent board tool fills Variant from the
+// creating session when the argument is omitted. Description and Criteria
+// are sent to the agent alongside the title and shown on the card. Findings
+// holds the review agent's findings (set when the review session finishes);
+// ReviewSessionID links the review session while it inspects the card.
 //
 // Live status: Status is the card's runtime state — "running", "waiting"
 // (needs attention: pending question or permission), "error" or "blocked"
@@ -129,6 +131,7 @@ type Card struct {
 	WorktreePath string       `json:"worktreePath,omitempty"`
 	Agent        string       `json:"agent,omitempty"`
 	Model        string       `json:"model,omitempty"`
+	Variant      string       `json:"variant,omitempty"`
 	Description  string       `json:"description,omitempty"`
 	Criteria     string       `json:"criteria,omitempty"`
 	Findings     string       `json:"findings,omitempty"`
@@ -371,6 +374,7 @@ type AddOpts struct {
 	Isolate     bool
 	Agent       string
 	Model       string
+	Variant     string
 	Description string
 	Criteria    string
 	BlockedBy   []string
@@ -406,6 +410,7 @@ func Add(projectID, title string, o AddOpts) (Card, error) {
 		Isolate:     o.Isolate,
 		Agent:       o.Agent,
 		Model:       o.Model,
+		Variant:     o.Variant,
 		Description: o.Description,
 		Criteria:    o.Criteria,
 		BlockedBy:   o.BlockedBy,

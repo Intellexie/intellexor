@@ -41,6 +41,7 @@ func (s *Server) createBoardCard(w http.ResponseWriter, r *http.Request) *apiErr
 		Attachments []board.Attachment `json:"attachments"`
 		Agent       string             `json:"agent"`
 		Model       string             `json:"model"`
+		Variant     string             `json:"variant"`
 		Description string             `json:"description"`
 		Criteria    string             `json:"criteria"`
 		BlockedBy   []string           `json:"blockedBy"`
@@ -59,6 +60,7 @@ func (s *Server) createBoardCard(w http.ResponseWriter, r *http.Request) *apiErr
 		Isolate:     body.Isolate,
 		Agent:       body.Agent,
 		Model:       body.Model,
+		Variant:     body.Variant,
 		Description: body.Description,
 		Criteria:    body.Criteria,
 		BlockedBy:   body.BlockedBy,
@@ -86,6 +88,7 @@ func (s *Server) patchBoardCard(w http.ResponseWriter, r *http.Request) *apiErro
 		Isolate     *bool               `json:"isolate"`
 		Agent       *string             `json:"agent"`
 		Model       *string             `json:"model"`
+		Variant     *string             `json:"variant"`
 		Description *string             `json:"description"`
 		Criteria    *string             `json:"criteria"`
 		Attachments *[]board.Attachment `json:"attachments"`
@@ -146,7 +149,7 @@ func (s *Server) patchBoardCard(w http.ResponseWriter, r *http.Request) *apiErro
 	}
 	// the richer card fields (title/agent/model/description/criteria/attachments)
 	// and the dependency list are plain edits under one lock
-	if body.Agent != nil || body.Model != nil || body.Description != nil || body.Criteria != nil || body.BlockedBy != nil || body.Attachments != nil || body.Title != nil {
+	if body.Agent != nil || body.Model != nil || body.Variant != nil || body.Description != nil || body.Criteria != nil || body.BlockedBy != nil || body.Attachments != nil || body.Title != nil {
 		card, err := board.Edit(s.boardProjectID(r), r.PathValue("cardID"), func(c *board.Card) error {
 			if body.Title != nil {
 				c.Title = *body.Title
@@ -156,6 +159,9 @@ func (s *Server) patchBoardCard(w http.ResponseWriter, r *http.Request) *apiErro
 			}
 			if body.Model != nil {
 				c.Model = *body.Model
+			}
+			if body.Variant != nil {
+				c.Variant = *body.Variant
 			}
 			if body.Description != nil {
 				c.Description = *body.Description

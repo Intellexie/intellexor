@@ -276,17 +276,22 @@ func startCard(i *Instance, projectID, cardID string) (string, error) {
 	// default (first connected provider with its preferred model), so a
 	// scheduled, tool-driven or dependency start lands on the model the
 	// user actually uses, never on whatever the prompt-time fallbacks
-	// (config model, pickDefault) would scrape together. With nothing
-	// connected, stay unpinned and let the prompt resolve (and error) as
-	// usual.
+	// (config model, pickDefault) would scrape together. Thinking effort is
+	// independent: only the card's explicit variant (including one inherited
+	// from its creating session) applies; the global composer's variant does
+	// not leak into standalone cards. With nothing connected, stay unpinned
+	// and let the prompt resolve (and error) as usual.
 	agentName := card.Agent
 	if agentName == "" {
 		agentName = "build"
 	}
 	sel := cardModelSel(card.Model)
-	selVariant := ""
+	selVariant := card.Variant
+	if strings.EqualFold(strings.TrimSpace(selVariant), "default") || strings.EqualFold(strings.TrimSpace(selVariant), "normal") {
+		selVariant = ""
+	}
 	if sel == nil {
-		sel, selVariant = defaultModelSel(i.Directory)
+		sel, _ = defaultModelSel(i.Directory)
 	}
 	sess := &session.Session{
 		ProjectID: projectID,

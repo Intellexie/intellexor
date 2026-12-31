@@ -52,7 +52,7 @@ func (BoardTool) Description() string {
 - When you finish working on the card linked to this session, move it to the done column (action "move", column "done") — the card is resolved automatically, no ID needed.
 - Use action "list" to see all cards with their IDs, titles, columns, status and watchers.
 - Use action "add" to create a follow-up card for work that is out of scope for the current task.
-- Use action "edit" to refine a card that is still waiting in planning or open (title, description, criteria, agent, model, isolate, blockedBy) instead of recreating it.
+- Use action "edit" to refine a card that is still waiting in planning or open (title, description, criteria, agent, model, variant, isolate, blockedBy) instead of recreating it.
 - Use action "watch" when your work depends on another card: you receive a message on behalf of the user as soon as that card is marked done.
 - Use action "link" to chain a follow-up card to this one: when this card is moved to done, the target card starts automatically in a fresh session (only cards still waiting in planning or open can be targeted). The link lives on the card that must finish first: to make card B start after card A is done, pass {"action": "link", "card": "A", "target": "B"}. "blockedBy" (on add) declares dependencies the other way round: a card with blockers only starts once all of them are done.
 - Use action "start" to begin work on a card in a fresh session, exactly like the user clicking Start on the board.
@@ -61,8 +61,8 @@ func (BoardTool) Description() string {
 ## Actions
 - "list": returns every card (id, title, column, status, blockedBy, watchers).
 - "move": moves a card to another column. Pass "card" to move a specific card by ID; omit it to move the card linked to the current session.
-- "add": creates a card with "title" in a waiting column — "column" "planning" or "open" (default; move it afterwards to start work). Optional: "description", "criteria" (acceptance criteria), "agent", "model" ("provider/model"), "blockedBy" (array of card IDs), "isolate".
-- "edit": changes fields on a card that is still waiting in planning or open: "title", "description", "criteria", "agent", "model", "isolate", "blockedBy" (empty array clears the dependencies). Only pass the fields you want to change; started or finished cards cannot be edited.
+- "add": creates a card with "title" in a waiting column — "column" "planning" or "open" (default; move it afterwards to start work). Optional: "description", "criteria" (acceptance criteria), "agent", "model" ("provider/model"), "variant" (thinking effort; omitted inherits this session's current level), "blockedBy" (array of card IDs), "isolate".
+- "edit": changes fields on a card that is still waiting in planning or open: "title", "description", "criteria", "agent", "model", "variant", "isolate", "blockedBy" (empty array clears the dependencies). Only pass the fields you want to change; started or finished cards cannot be edited.
 - "watch" / "unwatch": start/stop watching a card — pass "card" to watch a specific card by ID, or omit it to use the card linked to the current session. Watchers are messaged when the card is marked done. Watching the card linked to this session is rejected: you are already working on it.
 - "link" / "unlink": chain cards so one starts automatically when another finishes. The link lives on the card that must finish first and points at the card that starts next: to make card B start after card A is done, pass {"action": "link", "card": "A", "target": "B"} (A may be the card linked to this session). Passing it reversed is corrected automatically when the direction is detectable (the intended follow-up is still waiting while the other card already started) — but when both cards are still waiting, get the direction right. "unlink" removes the link.
 - "schedule": set a timed start on a card — a background scheduler starts it (exactly like "start") when the time passes. Only cards still waiting in planning or open can be scheduled; startAt 0 clears the schedule.
@@ -110,6 +110,10 @@ func (BoardTool) Schema() map[string]any {
 				"type":        "string",
 				"description": "Model the card runs with, as \"provider/model\" (actions add and edit); empty = the default model",
 			},
+			"variant": map[string]any{
+				"type":        "string",
+				"description": "Thinking effort for the card (actions add and edit): minimal, low, medium/default, or high. Omitted on add inherits the creating session's current level; empty explicitly selects the provider default",
+			},
 			"blockedBy": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
@@ -147,6 +151,7 @@ func (t BoardTool) Run(c *Ctx, args json.RawMessage) (Result, error) {
 		Criteria    *string  `json:"criteria"`
 		Agent       *string  `json:"agent"`
 		Model       *string  `json:"model"`
+		Variant     *string  `json:"variant"`
 		BlockedBy   []string `json:"blockedBy"`
 		Target      string   `json:"target"`
 		StartAt     int64    `json:"startAt"`
@@ -219,11 +224,16 @@ func (t BoardTool) Run(c *Ctx, args json.RawMessage) (Result, error) {
 		if p.Column != "" && !board.IsWaiting(p.Column) {
 			return Result{}, errors.New("cards can only be added to the planning or open column (move the card afterwards to start work on it)")
 		}
+		variant := c.Variant
+		if p.Variant != nil {
+			variant = *p.Variant
+		}
 		card, err := board.Add(projectID, *p.Title, board.AddOpts{
 			Column:      p.Column,
 			Isolate:     p.Isolate != nil && *p.Isolate,
 			Agent:       deref(p.Agent),
 			Model:       deref(p.Model),
+			Variant:     variant,
 			Description: deref(p.Description),
 			Criteria:    deref(p.Criteria),
 			BlockedBy:   p.BlockedBy,
@@ -249,8 +259,8 @@ func (t BoardTool) Run(c *Ctx, args json.RawMessage) (Result, error) {
 		if p.Card == "" {
 			return Result{}, errors.New("edit requires a card ID (see action list)")
 		}
-		if p.Title == nil && p.Description == nil && p.Criteria == nil && p.Agent == nil && p.Model == nil && p.Isolate == nil && p.BlockedBy == nil {
-			return Result{}, errors.New("edit requires at least one field to change: title, description, criteria, agent, model, isolate or blockedBy")
+		if p.Title == nil && p.Description == nil && p.Criteria == nil && p.Agent == nil && p.Model == nil && p.Variant == nil && p.Isolate == nil && p.BlockedBy == nil {
+			return Result{}, errors.New("edit requires at least one field to change: title, description, criteria, agent, model, variant, isolate or blockedBy")
 		}
 		if p.Title != nil && strings.TrimSpace(*p.Title) == "" {
 			return Result{}, errors.New("title cannot be empty")
@@ -299,6 +309,9 @@ func (t BoardTool) Run(c *Ctx, args json.RawMessage) (Result, error) {
 			}
 			if p.Model != nil {
 				c.Model = *p.Model
+			}
+			if p.Variant != nil {
+				c.Variant = *p.Variant
 			}
 			if p.Isolate != nil {
 				c.Isolate = *p.Isolate

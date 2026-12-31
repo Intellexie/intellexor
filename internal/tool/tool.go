@@ -66,6 +66,9 @@ type Ctx struct {
 	Directory string
 	Worktree  string
 	Agent     string
+	// Variant is the thinking-effort level of the assistant turn invoking
+	// the tool. Board-card creation inherits it when no variant is passed.
+	Variant string
 	// Timezone is the device timezone of the user's web UI client (IANA
 	// name, recorded on the session from the X-Timezone header). Tools that
 	// report times should format them in this zone; empty means unknown

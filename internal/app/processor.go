@@ -37,6 +37,8 @@ type processor struct {
 	ruleset []session.PermissionRule
 	model   provider.Model
 
+	variant string
+
 	// costOverride, when set, replaces the per-token usageCost computation in
 	// finishStep — the claude CLI backend reports the run's cost estimate
 	// directly (result.total_cost_usd).
@@ -44,11 +46,15 @@ type processor struct {
 }
 
 func newProcessor(i *Instance, s *session.Session, m *session.AssistantMessage) *processor {
-	return &processor{
+	p := &processor{
 		i: i, s: s, msg: m,
 		text: map[string]*strings.Builder{}, textPart: map[string]*session.Part{},
 		reasoning: map[string]*strings.Builder{}, reasonPart: map[string]*session.Part{},
 	}
+	if m != nil {
+		p.variant = m.Variant
+	}
+	return p
 }
 
 // sessionRoot is the root relative paths resolve against: the session's
@@ -296,6 +302,7 @@ func (p *processor) runTool(ctx context.Context, ev provider.StreamEvent, agentN
 		Directory: p.s.Directory,
 		Worktree:  sessionRoot(p.s),
 		Agent:     agentName,
+		Variant:   p.variant,
 		Timezone:  p.s.Timezone,
 		Meta: func(title string, metadata map[string]any) {
 			st := part.State
