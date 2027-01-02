@@ -46,10 +46,11 @@ var errNotWaiting = errors.New("only cards waiting in the planning or open colum
 func (BoardTool) Name() string { return "board" }
 
 func (BoardTool) Description() string {
-	return `Work with the project kanban board (columns: planning, open, inprogress, review, done).
+	return `Work with the project kanban board (columns: planning, open, inprogress, blocked, review, done).
 
 ## When to use
 - When you finish working on the card linked to this session, move it to the done column (action "move", column "done") — the card is resolved automatically, no ID needed.
+- When you need input or a decision from the user and are not using the question tool, first move your linked card to blocked (action "move", column "blocked"), then ask in your response. When the user responds and you resume work, move it back to inprogress. Cards in blocked need the user's attention; do not mark them done while waiting.
 - Use action "list" to see all cards with their IDs, titles, columns, status and watchers.
 - Use action "add" to create a follow-up card for work that is out of scope for the current task.
 - Use action "edit" to refine a card that is still waiting in planning or open (title, description, criteria, agent, model, variant, isolate, blockedBy) instead of recreating it.
@@ -87,8 +88,8 @@ func (BoardTool) Schema() map[string]any {
 			},
 			"column": map[string]any{
 				"type":        "string",
-				"enum":        []any{"planning", "open", "inprogress", "review", "done"},
-				"description": "Target column for move; for add, the waiting column to create the card in (planning or open, default open)",
+				"enum":        []any{"planning", "open", "inprogress", "blocked", "review", "done"},
+				"description": "Target column for move; for add, the waiting column to create the card in (planning or open, default open). Use blocked when your linked card needs user input, and inprogress when work resumes",
 			},
 			"title": map[string]any{
 				"type":        "string",
@@ -164,7 +165,10 @@ func (t BoardTool) Run(c *Ctx, args json.RawMessage) (Result, error) {
 			return Result{}, err
 		}
 	}
-	projectID := store.ProjectID(c.Directory)
+	projectID := c.ProjectID
+	if projectID == "" {
+		projectID = store.ProjectID(c.Directory)
+	}
 
 	switch p.Action {
 	case "list":
@@ -181,7 +185,7 @@ func (t BoardTool) Run(c *Ctx, args json.RawMessage) (Result, error) {
 
 	case "move":
 		if p.Column == "" {
-			return Result{}, errors.New("move requires a target column (planning, open, inprogress, review or done)")
+			return Result{}, errors.New("move requires a target column (planning, open, inprogress, blocked, review or done)")
 		}
 		id := p.Card
 		if id == "" {
@@ -199,7 +203,7 @@ func (t BoardTool) Run(c *Ctx, args json.RawMessage) (Result, error) {
 			return Result{}, fmt.Errorf("card not found: %s (use action list to see card IDs)", id)
 		}
 		if err == board.ErrBadColumn {
-			return Result{}, fmt.Errorf("unknown column %q (valid: planning, open, inprogress, review, done)", p.Column)
+			return Result{}, fmt.Errorf("unknown column %q (valid: planning, open, inprogress, blocked, review, done)", p.Column)
 		}
 		if err != nil {
 			return Result{}, err

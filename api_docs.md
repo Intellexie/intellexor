@@ -247,7 +247,7 @@ Body (all optional):
 **200**: `Session`. **404**: `SessionNotFoundError`.
 
 ### 3.4 `DELETE /session/{sessionID}` — delete session
-Aborts any running prompt first, removes storage, and detaches any board card still linked to the session (its `sessionID`/`reviewSessionID` is cleared and a `board.updated` is broadcast). **200**: `true`. Event: `session.deleted`.
+Releases pending questions and aborts any running prompt, waits for its cleanup, then removes storage. Any board card still linked to the session is detached (its `sessionID`/`reviewSessionID` is cleared); a linked `inprogress`/`blocked` card returns to `open`, and a `board.updated` is broadcast. **200**: `true`. Event: `session.deleted`.
 
 ### 3.5 `PATCH /session/{sessionID}` — update session
 
@@ -262,7 +262,7 @@ Body (all optional):
 }
 ```
 
-**200**: updated `Session`. Event: `session.updated`.
+**200**: updated `Session`. Event: `session.updated`. Archiving with a nonzero timestamp releases pending questions, aborts and waits for the active run, and returns a linked `inprogress`/`blocked` card to `open` while retaining its historical session link. Restoring with `0` changes only the session flag; it does not reactivate the card. Title, metadata and permission changes in the same request are saved atomically with the archive flag.
 
 ### 3.6 `GET /session/{sessionID}/children`
 **200**: array of `Session` with `parentID == id` (`[]` if none).
@@ -324,7 +324,7 @@ Cancels the run and rejects pending permissions with reason `"Aborted"`. **200**
 
 ### 3.15a `POST /session/{sessionID}/retry` — retry a failed turn
 
-Body: `{ "messageID": "msg_..." }` (required — the failed assistant message, not the user message). **204 No Content**; progress arrives via SSE. **400** for a missing/unknown ID, a stale error card, an already-running session, or an aborted or successful message.
+Body: `{ "messageID": "msg_..." }` (required — the failed assistant message, not the user message). **204 No Content**; progress arrives via SSE. **400** for a missing/unknown ID, a stale error card, an archived session, an already-running session, or an aborted or successful message. A retry may supersede a busy run only when every pending question belongs to that same current run generation; stale, untracked or mixed-run questions are rejected without dismissing questions or aborting work. If the superseded run rewrites its latest attempt as `MessageAbortedError` while unwinding, that expected rewrite is accepted only for the run being superseded.
 
 Retries only the latest visible failed assistant attempt in the addressed session. This works in top-level and subagent sessions: for a subagent, only that child session is retried; the parent is not resumed, modified, or notified. The original user message, text, attachments, agent, model and thinking variant are preserved and the user message is not duplicated. A failed attempt without tool results is replaced so its partial output is not replayed. If it already completed tools, that attempt is retained and the next step resumes from its saved `tool_use`/`tool_result` pairs without executing those tools again; failed partial text is excluded from provider history. The web UI shows **Retry** on eligible latest error cards, including the subagent read-only view.
 
@@ -421,7 +421,7 @@ When the agent calls the `question` tool, the UI must answer:
 - `POST /question/{requestID}/reply` — body: `{ "answers": [["option label", ...], ...] }` (one array per question). **200**: `true`. Event: `question.replied`.
 - `POST /question/{requestID}/reject` — no body. **200**: `true`. Event: `question.rejected`. Rejecting also **aborts the session run** (like `POST /session/{id}/abort`): the agent is blocked on the answer and must not resume with the refusal as a tool result.
 
-The asking tool call blocks until reply/reject. On reply the agent continues with the answers; on reject the run is stopped.
+The asking tool call blocks until reply/reject. On reply the agent continues with the answers; on reject the run is stopped. For a card-linked worker session, asking moves its active card to the `blocked` column; the final actual answer returns it to `inprogress`. Reject/abort leaves it blocked for explicit user resume. `GET /question` includes pending requests from all already-running instances of the current project (including isolated worktrees), and reply/reject routes resolve the instance that owns the request.
 
 ---
 
@@ -433,7 +433,7 @@ The asking tool call blocks until reply/reject. On reply the agent continues wit
 {
   "id": "1",                    // plain number string; max+1, never repurposed
   "title": "...",               // also used as session title + prompt on start
-  "column": "planning" | "open" | "inprogress" | "review" | "done",
+  "column": "planning" | "open" | "inprogress" | "blocked" | "review" | "done",
   "order": 0,                   // position within column, ascending, always dense 0..n-1
   "created": 0,                 // unix ms
   "sessionID": "ses_...",       // optional — session working on the card
@@ -464,14 +464,15 @@ The asking tool call blocks until reply/reject. On reply the agent continues wit
 
 Semantics:
 
-- Cards are created **only in a waiting column** (`planning` or `open`). Columns in display order: `planning` → `open` → `inprogress` → `review` → `done`. `planning` holds ideas not yet ready to be picked up; it behaves exactly like `open` (start/schedule/link/isolate all work from both waiting columns).
+- Cards are created **only in a waiting column** (`planning` or `open`). Columns in display order: `planning` → `open` → `inprogress` → `blocked` → `review` → `done`. `planning` holds ideas not yet ready to be picked up; it behaves exactly like `open` (start/schedule/link/isolate all work from both waiting columns).
 - **Starting a card** (Start button / agent `board` tool / dependency trigger / scheduler) creates a session titled with the card title, moves the card to `inprogress`, links `sessionID`, and prompts the session with the title + description + acceptance criteria + attachments. A session link the card still carries is replaced (the old session, if alive, is aborted) — starting always means a fresh session, even after the card was moved back or its previous session was deleted. The card's `agent`, `model` and `variant` are used; empty values fall back to the defaults (build agent, last-selected/default model, provider-default thinking). The global composer's thinking level is **not** inherited by standalone cards. When the agent `board` tool creates a card without an explicit `variant`, the card stores the creating session's active thinking level; an explicit value (including `""` or `"default"`) overrides inheritance.
 - **Dependencies**: a card with `blockedBy` only starts once every blocker is in `done` (missing blocker IDs count as satisfied). When a card reaches done, every waiting card whose `blockedBy` list is non-empty and fully satisfied is started automatically — cards without any `blockedBy` entry are never auto-started (they wait for a manual start). The legacy single `link` is migrated into the target's `blockedBy` on load and still accepted (deprecated) in the API — setting `link` to X is equivalent to adding the card to X's `blockedBy`. Config `board.max_running` caps how many cards the automatic flow runs at once (manual starts are never capped).
-- **Review stage**: a card enters `review` only by an explicit move (web UI drag, `PATCH /board/card/{id}` with `column: "review"`, or the agent `board` tool's `move` action) — a card's session going idle never moves the card or spawns a review session. When a card lands in `review`, the configured review agent (config `board.review_agent`, default the built-in `review` agent; `board.auto_review: false` disables the run) inspects the card's changes in a fresh session. Its report is attached to the card as `findings`. **Approve** (`POST /board/card/{id}/approve`) moves the card to `done` (merging an isolated worktree first); **reject** (`POST /board/card/{id}/reject`) moves it back to `inprogress` and prompts its session with the findings. A new prompt on the card's session moves it out of review automatically.
+- **Blocked / needs attention**: an active card whose worker session asks a question through the `question` tool moves automatically from `inprogress` to `blocked`. Answering the final pending question moves it back to `inprogress` immediately; if several questions are pending, answering only one leaves it blocked. Dismissing or aborting a question does **not** count as an answer, so the card remains blocked until the user explicitly resumes it. An explicit user prompt, shell/command, ACP prompt or manual retry also moves a blocked card back to `inprogress`; when a question is still pending, that action supersedes the old question/run instead of queuing behind it, but only when all pending questions belong to the current run generation. Stale, untracked or mixed-run questions are rejected without side effects. Automated prompts (alarms, watchers, card starts, subagents) never unblock a card. Card-linked agents are instructed to move their own card to `blocked` when asking for input in a normal response instead of using the question tool, and back to `inprogress` when work resumes. Sessions without a linked card are unaffected. Automatic transitions are compare-and-swap on the linked session and expected source column: they never move `done`/`review`/waiting cards, and archived sessions are excluded. Deleting a session returns its linked `inprogress`/`blocked` card to `open`; archiving does the same while retaining the historical session link. Importing a board without session links returns a blocked card to `open`. Explicitly unlinking a blocked card also stops its run and returns it to `open`. Blocked cards with a linked session count toward `board.max_running`; sessionless blocked cards do not consume a slot.
+- **Review stage**: a card enters `review` only by an explicit move (web UI drag, `PATCH /board/card/{id}` with `column: "review"`, or the agent `board` tool's `move` action) — a card's session going idle never moves the card or spawns a review session. When a card lands in `review`, the configured review agent (config `board.review_agent`, default the built-in `review` agent; `board.auto_review: false` disables the run) inspects the card's changes in a fresh session. Its report is attached to the card as `findings`. **Approve** (`POST /board/card/{id}/approve`) moves the card to `done` (merging an isolated worktree first); **reject** (`POST /board/card/{id}/reject`) moves it back to `inprogress` and prompts its session with the findings. A new explicit user prompt on the card's session moves it out of review automatically; automated prompts and archived sessions do not.
 - **Worktree isolation**: when a card has `isolate: true` (or config `worktree.enabled` is on), its session runs in a fresh git worktree at `<repo>/.intellexor/worktrees/card-<id>` on a new branch `itx/card-<id>` (uniquified with `-2`, `-3`, … on retry), branched from config `worktree.base` or the repo's current HEAD. The session keeps the parent repo's project ID, so board and session storage stay grouped. `branch`/`worktreePath` are recorded on the card and `worktree` on the session. `POST /board/card/{id}/merge` merges the branch back (committing uncommitted worktree changes first), removes the worktree + branch, and returns the session to the repo directory.
 - Moving a card to **`done`** prompts all `watchers` (on behalf of the user) and triggers the dependency flow.
 - `sessionID` can only be set while the card is waiting (`planning`/`open`); setting a new value **replaces** any link the card still carries (a previous run that was moved back), and `""` clears it. `startAt` can only be set while waiting and unowned (`0` clears). `link` targets must exist, not be self, and be waiting; `blockedBy` entries must exist and not be self.
-- **Live status**: the server keeps `status`/`statusText`/`startedAt`/`cost`/`tokens` in sync with the card's session — `running` while the session works, `waiting` when a question or permission is pending (needs attention), `blocked` after a non-retryable provider failure (with the error in `statusText`), `idle` otherwise. Status changes ride on `board.updated` broadcasts.
+- **Live status**: the server keeps `status`/`statusText`/`startedAt`/`cost`/`tokens` in sync with the card's session — `running` while the session works, `waiting` when a question or permission is pending (needs attention), `blocked` after a non-retryable provider failure (with the error in `statusText`), `idle` otherwise. This runtime status is independent from the `blocked` **column**: a card in that column normally keeps `status: "waiting"` and `statusText: "waiting for user input"` across idle/retry/abort/usage refreshes until the user resumes it. A provider failure remains visible as runtime `status: "blocked"` with its error text. Moving a card to **Done keeps its session link and does not abort the run**, so the current linked session continues to update runtime status and usage there; the Done column itself is not an idle label. Runtime writes are guarded by session link, column, and run generation so delayed events from an older run or a re-linked session cannot overwrite newer state. Status changes ride on `board.updated` broadcasts.
 - **Failure handling**: retryable provider errors (429/5xx, transport failures such as connection refused/DNS errors, mid-stream resets, stalls) are retried forever on an exponential backoff (5s doubling, capped at 10 min) until the endpoint recovers or the session is aborted — the card stays `running` with `retry` status events. Only non-retryable errors (4xx, bad request) mark the card `blocked` with the error. There is no model fallback: the card runs the model it is configured with.
 - Deleting a card clears links and `blockedBy` entries pointing at it.
 
@@ -511,7 +512,7 @@ Semantics:
 }
 ```
 
-Move semantics: leaving a waiting column (`planning`/`open`) clears `startAt` (a schedule is consumed by the start); moving from `inprogress` back to a waiting column **stops** the card — the released session's agent is aborted, but the `sessionID` link is **kept** so the conversation stays viewable (the UI shows View + an unlink control; `sessionID: ""` removes the link explicitly). Starting the card again always creates a **fresh** session and replaces the link. Moving to `done` keeps the session link.
+Move semantics: leaving a waiting column (`planning`/`open`) clears `startAt` (a schedule is consumed by the start); moving from `inprogress` **or `blocked`** back to a waiting column **stops** the card — the released session's agent is aborted, but the `sessionID` link is **kept** so the conversation stays viewable (the UI shows View + an unlink control; `sessionID: ""` removes the link explicitly, and a combined move+unlink still aborts the old session). Explicitly clearing the link of a blocked card without moving it also aborts the run and returns the card to `open`. Starting the card again always creates a **fresh** session and replaces the link. Moving to `done` keeps the session link and does not itself abort the run. Automatic question/user-attention transitions never move a card out of `done` or `review`.
 
 Errors: 404 `Card not found: <id>`; 400 with messages like `"Cards can only be added to the planning or open column"`, `"unknown column"`, `"Only cards still waiting (planning or open) can be scheduled"`.
 
@@ -763,7 +764,7 @@ Working directories with their own sessions/config, exposed in **opencode's `Pro
     "lastActivity": 0
   }
   ```
-  The `?archived=true` query param is accepted (opencode compat) but ignored — Intellexor never archives.
+  The `?archived=true` query param is accepted (opencode compat) but ignored — Intellexor does not archive projects or filter this project list. Session archiving is separate and is supported through `PATCH /session/{sessionID}` (§3.5).
 - `GET /project/current` → **200** opencode's `Project.Current` for the request's directory (default: server dir):
   ```jsonc
   { "id": "<sha1 hex>", "directory": "/abs", "canonical": "/abs" }
@@ -941,11 +942,11 @@ The server **never** sends `fs/*` or `terminal/*` requests.
 
 ### 13.2 Board tab
 
-1. `GET /board` → render five columns (`planning`, `open`, `inprogress`, `review`, `done`) sorted by `order`.
+1. `GET /board` → render six columns (`planning`, `open`, `inprogress`, `blocked`, `review`, `done`) sorted by `order`.
 2. Subscribe to `board.updated` → re-fetch `GET /board` (payload has no cards; also fires on card status changes).
 3. Create: `POST /board/card`. Move/reorder/link/schedule/edit: `PATCH /board/card/{id}`. Delete: `DELETE /board/card/{id}`.
 4. Start button → `POST /board/card/{id}/start` — returns `{ "sessionID": ... }`; the server creates the session, moves the card to `inprogress` and prompts it with the full task (title, description, criteria, attachments) in the background (watch `session.created` + `board.updated`).
-5. Review cards: `POST /board/card/{id}/approve` (→ done) or `/reject` (→ inprogress + findings prompt).
+5. Review cards: `POST /board/card/{id}/approve` (→ done) or `/reject` (→ inprogress + findings prompt). Blocked cards: open their linked session and answer the question or send an explicit prompt to return them to inprogress.
 6. Export/import via `GET /board/export` / `POST /board/import?mode=`.
 
 ### 13.3 Cron tab
@@ -997,9 +998,9 @@ The server **never** sends `fs/*` or `terminal/*` requests.
 | `POST /session/{id}/revert` / `unrevert` | rewind / restore |
 | `POST /session/{id}/permissions/{pid}` | reply to permission |
 | `GET /permission` + `POST /permission/{id}/reply` | permissions (inert) |
-| `GET /question` + `POST /question/{id}/reply|reject` | question dock |
+| `GET /question` + `POST /question/{id}/reply|reject` | question dock; lists/routes pending requests across same-project instances, including isolated worktrees |
 | `GET /board` | cards |
-| `POST /board/card`, `PATCH/DELETE /board/card/{id}` | mutate |
+| `POST /board/card`, `PATCH/DELETE /board/card/{id}` | mutate; columns include `blocked`, active-card stop/unlink recovery |
 | `POST /board/card/{id}/start` | start a waiting card: new session linked + prompted with the full task |
 | `POST /board/card/{id}/merge` | merge an isolated card's worktree branch + cleanup |
 | `POST /board/card/{id}/approve`, `POST /board/card/{id}/reject` | resolve a review card (done / back to inprogress) |
@@ -1039,7 +1040,7 @@ This section specifies **what a complete Intellexor UI must do**. Sections 1–1
 Required top-level structure (names are free; behavior is not):
 
 1. **Icon rail** (far left, ~64px): brand/logo, sidebar toggle, board-panel toggle, current workspace avatar, other open workspaces, new-workspace button, settings button.
-2. **Board panel** (optional left panel, ~300px): compact list of `inprogress` + `review` + `open` + `planning` kanban cards; click opens the board.
+2. **Board panel** (optional left panel, ~300px): compact list with `blocked` (“Needs Attention”) first, then `inprogress` + `review` + `open` + `planning` kanban cards; click opens the session/board. A blocked-count badge is shown on the rail button and Board tab even while the panel is closed.
 3. **Session sidebar** (~280px): workspace title, "New session" button, a session search box (title filter, §15.6), session list grouped by day (Today / Yesterday / Older), sorted by `time.updated` descending, with an "Archived (N)" collapsible section.
 4. **Main area**: everything else — workspace tab bar, session tab bar, and the active view.
 5. Overlays: modal root and a toast stack (bottom-right).
@@ -1127,13 +1128,14 @@ The composer is the heart of the app. Requirements:
 
 ### 15.7 Kanban board
 
-- Five columns `planning` / `open` / `inprogress` / `review` / `done` (§5), cards sorted by `order`; per-column collapse persisted (collapsed columns become vertical buttons in a rail, still droppable). Reload on `board.updated`.
+- Six columns `planning` / `open` / `inprogress` / `blocked` / `review` / `done` (§5), cards sorted by `order`; per-column collapse persisted (collapsed columns become vertical buttons in a rail, still droppable). Reload on `board.updated`.
 - **Create:** header modal (with a Planning/Open column picker) **and** an inline "Add card…" textarea pinned to the bottom of the Planning and Open columns — all support attachments/paste; `POST /board/card {title, column:"planning"|"open", attachments, isolate?, description?, criteria?, agent?, model?}`. Drafts survive re-renders. Cards can only be created in a waiting column. Enter creates; Ctrl/Shift+Enter newline. Both creators offer an **"Isolate in a git worktree"** toggle (`isolate: true`); the modal also offers description, acceptance criteria, agent and model.
 - **Edit/delete:** waiting cards (Planning/Open) only — edit modal or double-click title (contenteditable) → `PATCH /board/card/{id}` (also description/criteria/agent/model); delete with confirm.
-- **Move:** HTML5 drag & drop with insert-before computed from pointer position; optimistic local reorder, then `PATCH {column, before}`. Moving out of In Progress asks "Stop the agent?".
-- **Start:** waiting cards (Planning/Open) get **Start** → `POST /board/card/{id}/start` (§5.2) → open a tab for the returned `sessionID` without switching. The server does the rest (session, move to inprogress, full-task prompt). Cards with `sessionID` get **View**; waiting cards that kept the link of a moved-back run also get a small **unlink** icon (`PATCH {sessionID: ""}`); in-progress cards show a spinner while their session is busy.
+- **Move:** HTML5 drag & drop with insert-before computed from pointer position; optimistic local reorder, then `PATCH {column, before}`. Moving an active card back to a waiting column asks "Stop the agent?"; moving it to Done uses a separate completion confirmation because the session link is kept and the run is not aborted by that move alone.
+- **Start:** waiting cards (Planning/Open) get **Start** → `POST /board/card/{id}/start` (§5.2) → open a tab for the returned `sessionID` without switching. The server does the rest (session, move to inprogress, full-task prompt). Cards with `sessionID` get **View**; blocked cards label it **View** and open the session so the user can answer/unblock. Waiting cards that kept the link of a moved-back run also get a small **unlink** icon (`PATCH {sessionID: ""}`); cards show a spinner whenever a linked worker or review session is busy, regardless of column.
 - **Dependencies:** waiting cards with unmet `blockedBy` render a "⛔ blocked by #x, #y" badge; they start automatically once their blockers are done (server-side, capped by `board.max_running`).
-- **Live status:** cards show a status row — spinner + elapsed time while `running`, "⏳ waiting for input" when a question/permission is pending, "⛔ <error>" when `blocked` — plus a tokens/cost snapshot (`c.tokens`, `c.cost`). Cards with a pending question/permission are the "needs attention" highlight.
+- **Live status:** cards show a status row — spinner + elapsed time while `running`, "⏳ waiting for input" when a question/permission is pending, "⛔ <error>" when runtime `status` is `blocked` — plus a tokens/cost snapshot (`c.tokens`, `c.cost`). Activity is derived from the same live `GET /session/status` map and `session.status` events used by session tabs and Stop, for both `sessionID` and `reviewSessionID`, in every column. A stale persisted snapshot cannot hide a busy session or keep an idle one running. Cards in the `blocked` **column** normally show “waiting for user input” and pulse, even after dismiss/abort; a provider failure remains visible as runtime `status: "blocked"`. Done cards never print an "idle" label; they show live activity when their retained session is still running and otherwise only usage/findings. This is distinct from provider-failure runtime status and from `blockedBy` dependency badges.
+- **Needs attention:** the compact board panel lists Blocked first as “Needs Attention”. The rail board button and fixed Board tab show a blocked-count badge even when the panel is closed; blocked cards/rows pulse until an actual answer or explicit user prompt returns them to In Progress.
 - **Review stage:** cards in `review` show the review agent's `findings` and **Approve** (`POST /board/card/{id}/approve`) / **Reject** (`POST /board/card/{id}/reject`) buttons. Reject sends the card back to In Progress and prompts its session with the findings.
 - **Schedule:** waiting cards get **Schedule** → datetime picker + presets (1h/2h/8h/24h) → `PATCH {startAt}` (unix ms; 0 removes). Show a 🕐 badge with humanized time; the server starts the card.
 - **Linking (follow-ups):** each card has a draggable link pill; dropping it on an Open card sets `PATCH {link: dst}` — when the source is done, the target auto-starts (equivalent to adding the source to the target's `blockedBy`). Render animated dashed SVG bezier curves between linked cards (border-to-border, highlighted on hover); redraw on resize/scroll. Click the pill to unlink (`link: ""`).
@@ -1193,7 +1195,7 @@ A new UI is feature-complete when all of the following are true:
 - [ ] Message actions: copy, revert (+ banner/restore), fork
 - [ ] Session: create/rename/archive/delete, day-grouped sidebar with status dots, context/cost ring + popover, export/import
 - [ ] Docks: permission (Deny/Allow once/Allow always), question wizard with dismiss, todos with clear
-- [ ] Board: 5 columns (planning/open/inprogress/review/done), drag & drop with insert-before, add-card inline + modal with attachments, edit/delete, Start/Schedule/View, link pills + SVG link lines, watchers, collapse, export/import (merge/replace), orchestrator chat column
+- [ ] Board: 6 columns (planning/open/inprogress/blocked/review/done), drag & drop with insert-before, add-card inline + modal with attachments, edit/delete, Start/Schedule/View/Resume, blocked-count attention badges, link pills + SVG link lines, watchers, collapse, export/import (merge/replace), orchestrator chat column
 - [ ] Cron tab: rows with running indicator, pause/play, live spec validation via preview endpoint, create/edit/delete
 - [ ] Alarms: ⏰ indicators, alarm list modal with countdowns, trigger-now, scheduled-message modal
 - [ ] Settings: theme + background toggles, provider/model/agent CRUD against the config endpoints

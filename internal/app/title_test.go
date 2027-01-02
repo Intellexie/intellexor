@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Intellexie/intellexor/internal/provider"
 	"github.com/Intellexie/intellexor/internal/session"
 	"github.com/Intellexie/intellexor/internal/store"
 )
@@ -56,6 +57,26 @@ func setupTitleTest(t *testing.T, cfg string) (*Instance, *session.Session) {
 		t.Fatal(err)
 	}
 	return i, s
+}
+
+// A manual rename made before the asynchronous fallback write must win over
+// title generation; the background writer must not restore an automatic title.
+func TestTitleGenerationPreservesExistingCustomTitle(t *testing.T) {
+	i, s := setupTitleTest(t, `{"model":"test/m","provider":{}}`)
+	stale := *s
+	custom := "My manually chosen title"
+	if _, err := i.Mgr.Update(s.ID, func(u *session.Session) { u.Title = custom }); err != nil {
+		t.Fatal(err)
+	}
+	parts := []session.Part{{Type: "text", Text: "automatic fallback"}}
+	i.generateTitle(&stale, parts, nil, provider.Model{})
+	fresh, err := i.Mgr.Find(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.Title != custom {
+		t.Fatalf("title generation overwrote custom title: got %q, want %q", fresh.Title, custom)
+	}
 }
 
 // The small model answers while the main step is still streaming; the title

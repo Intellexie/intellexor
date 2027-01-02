@@ -198,6 +198,57 @@ func TestDependencyConcurrencyCap(t *testing.T) {
 	waitCardSettled(t, i, projectID, started.ID)
 }
 
+// A blocked card still owns an active session and therefore consumes the
+// automatic dependency flow's max_running slot.
+func TestBlockedCardCountsTowardDependencyConcurrencyCap(t *testing.T) {
+	i, s := setupBoardTest(t, textSSE("should not start"), `"board": {"max_running": 1, "auto_review": false},`)
+	projectID := store.ProjectID(i.Directory)
+	blocked := linkCard(t, i, s, "Needs input", "blocked")
+	followup, err := board.Add(projectID, "Follow up", board.AddOpts{BlockedBy: []string{blocked.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := "done"
+	// Keep another card blocked while the completed blocker releases followup.
+	other := &session.Session{ProjectID: projectID, Directory: i.Directory, Title: "other blocked"}
+	if err := i.Mgr.Create(other); err != nil {
+		t.Fatal(err)
+	}
+	otherCard := linkCard(t, i, other, "Still waiting", "blocked")
+	// Wait for the real asynchronous done-hook worker before TestMain restores
+	// global config or the test's temporary data directory is removed.
+	hookDone := make(chan struct{})
+	instMu.Lock()
+	previousWork := doneHookWork
+	doneHookWork = func(in *Instance, projectID string) {
+		defer close(hookDone)
+		previousWork(in, projectID)
+	}
+	instMu.Unlock()
+	t.Cleanup(func() {
+		instMu.Lock()
+		doneHookWork = previousWork
+		instMu.Unlock()
+	})
+	if _, err := board.Update(projectID, blocked.ID, nil, &done, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-hookDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("done hook did not finish")
+	}
+	instMu.Lock()
+	doneHookWork = previousWork
+	instMu.Unlock()
+	if c, _ := cardByID(t, i, projectID, followup.ID); c.Column != "open" || c.SessionID != "" {
+		t.Fatalf("blocked card did not count toward cap: %+v", c)
+	}
+	if c, _ := cardByID(t, i, projectID, otherCard.ID); c.Column != "blocked" {
+		t.Fatalf("unrelated blocked card moved to %q", c.Column)
+	}
+}
+
 // A card picks its agent and model; its description and acceptance criteria
 // ride along with the title as the session's task.
 func TestCardAgentModelAndSpec(t *testing.T) {

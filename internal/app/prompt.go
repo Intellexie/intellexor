@@ -15,7 +15,6 @@ import (
 	"github.com/Intellexie/intellexor/internal/board"
 	"github.com/Intellexie/intellexor/internal/provider"
 	"github.com/Intellexie/intellexor/internal/session"
-	"github.com/Intellexie/intellexor/internal/store"
 	"github.com/Intellexie/intellexor/internal/util"
 )
 
@@ -68,24 +67,51 @@ func (i *Instance) RetryAsync(s *session.Session, failedID string) error {
 // startRetry validates and prepares a retry while holding the session lock.
 // The returned function executes the prepared run and releases the lock.
 func (i *Instance) startRetry(s *session.Session, failedID string) (func() (session.WithParts, error), error) {
+	// Validate before touching a pending question or run. A stale/invalid
+	// retry must not dismiss the user's question or abort active work.
+	supersededRun, userMsg, failedParts, err := i.validateRetry(s, failedID)
+	if err != nil {
+		return nil, err
+	}
+	if supersededRun != 0 && !i.supersedeQuestionRun(s.ID, supersededRun) {
+		return nil, errors.New("session is already running")
+	}
 	l := i.lock(s.ID)
 	l.Lock()
 
-	userMsg, failedParts, err := i.validateRetryLocked(s, failedID)
+	fresh, err := i.Mgr.Find(s.ID)
 	if err != nil {
 		l.Unlock()
 		return nil, err
 	}
+	*s = *fresh
+	if err := i.validateRetryLocked(s, failedID, supersededRun); err != nil {
+		l.Unlock()
+		return nil, err
+	}
+	// Cancellation can finish the old attempt and flush its final tool parts.
+	// Reload the turn under the session lock before deciding whether the failed
+	// attempt must be replaced or retained for its completed tool results.
+	userMsg, failedParts, err = i.validatedRetryTurn(s, failedID, supersededRun != 0)
+	if err != nil {
+		l.Unlock()
+		return nil, err
+	}
+	// Validation succeeded: this explicit retry resumes the card before the
+	// new run. Question resolution above never counts as an answer.
+	resumeBlockedCard(i, s.ID)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	i.setCancel(s.ID, cancel)
+	runID := i.beginRun(s.ID, cancel)
 	// Claim the session before releasing its lock. runLoop's busy status is
 	// idempotent; this also makes the retry visible to Stop immediately.
-	i.SetStatus(s.ID, StatusInfo{"type": "busy"})
+	i.setUserRun(s.ID, runID, true)
+	i.SetRunStatus(s.ID, runID, StatusInfo{"type": "busy"})
 
 	in := PromptInput{
 		MessageID:    userMsg.ID,
 		ResumeUserID: userMsg.ID,
+		UserInput:    true,
 		Agent:        userMsg.Agent,
 		System:       userMsg.System,
 		Tools:        userMsg.Tools,
@@ -102,8 +128,9 @@ func (i *Instance) startRetry(s *session.Session, failedID string) (func() (sess
 	if !hasToolResult(failedParts) {
 		if err := i.Mgr.DeleteMessage(s, failedID); err != nil {
 			cancel()
-			i.clearCancel(s.ID)
-			i.SetStatus(s.ID, StatusInfo{"type": "idle"})
+			i.clearCancel(s.ID, runID)
+			i.setUserRun(s.ID, runID, false)
+			i.SetRunStatus(s.ID, runID, StatusInfo{"type": "idle"})
 			l.Unlock()
 			return nil, err
 		}
@@ -112,30 +139,95 @@ func (i *Instance) startRetry(s *session.Session, failedID string) (func() (sess
 
 	return func() (session.WithParts, error) {
 		defer l.Unlock()
+		defer i.setUserRun(s.ID, runID, false)
 		defer func() {
 			cancel()
-			i.clearCancel(s.ID)
+			i.clearCancel(s.ID, runID)
 		}()
-		return i.runLoop(ctx, s, in)
+		return i.runLoop(ctx, s, in, runID)
 	}, nil
 }
 
-// validateRetryLocked returns the original user message and the failed
-// attempt's parts. The caller must hold the session lock.
-func (i *Instance) validateRetryLocked(s *session.Session, failedID string) (session.UserMessage, []session.Part, error) {
-	if i.statusBusy(s.ID) {
-		return session.UserMessage{}, nil, errors.New("session is already running")
+// validateRetry performs the read-only preflight used before superseding a
+// parked question. It returns the question run only when every pending
+// question belongs to that same current generation, plus the validated turn.
+// The latest-message check is repeated under the session lock after any
+// cancellation, since aborting the parked run may rewrite its error.
+func (i *Instance) validateRetry(s *session.Session, failedID string) (uint64, session.UserMessage, []session.Part, error) {
+	fresh, err := i.Mgr.Find(s.ID)
+	if err != nil {
+		return 0, session.UserMessage{}, nil, err
+	}
+	if sessionArchived(fresh) {
+		return 0, session.UserMessage{}, nil, errors.New("session is archived")
+	}
+	msgs, err := i.Mgr.LoadMessages(fresh)
+	if err != nil {
+		return 0, session.UserMessage{}, nil, err
+	}
+	userMsg, failedParts, err := validateRetryMessages(msgs, failedID)
+	if err != nil {
+		return 0, session.UserMessage{}, nil, err
+	}
+	runID, busy := i.runState(s.ID)
+	pendingRuns := i.Quest.PendingRunIDs(s.ID)
+	if len(pendingRuns) == 0 {
+		if busy {
+			return 0, session.UserMessage{}, nil, errors.New("session is already running")
+		}
+		return 0, userMsg, failedParts, nil
+	}
+	if runID == 0 || !busy {
+		return 0, session.UserMessage{}, nil, errors.New("session is already running")
+	}
+	for _, pendingRun := range pendingRuns {
+		if pendingRun == 0 || pendingRun != runID {
+			return 0, session.UserMessage{}, nil, errors.New("session is already running")
+		}
+	}
+	return runID, userMsg, failedParts, nil
+}
+
+// validateRetryLocked verifies that the preflighted failed message is still
+// the latest visible message and that no newer run claimed the session. The
+// caller must hold the session lock. supersededRun is nonzero only for the
+// exact question generation cancelled by startRetry.
+func (i *Instance) validateRetryLocked(s *session.Session, failedID string, supersededRun uint64) error {
+	if supersededRun == 0 && i.statusBusy(s.ID) {
+		return errors.New("session is already running")
+	}
+	if supersededRun != 0 {
+		runID, busy := i.runState(s.ID)
+		if runID != supersededRun && busy {
+			return errors.New("session is already running")
+		}
 	}
 	i.refresh(s)
+	if sessionArchived(s) {
+		return errors.New("session is archived")
+	}
+	_, _, err := i.validatedRetryTurn(s, failedID, supersededRun != 0)
+	return err
+}
+
+func (i *Instance) validatedRetryTurn(s *session.Session, failedID string, allowAborted bool) (session.UserMessage, []session.Part, error) {
 	msgs, err := i.Mgr.LoadMessages(s)
 	if err != nil {
 		return session.UserMessage{}, nil, err
 	}
+	return validateRetryMessagesAllowAborted(msgs, failedID, allowAborted)
+}
+
+func validateRetryMessages(msgs []session.WithParts, failedID string) (session.UserMessage, []session.Part, error) {
+	return validateRetryMessagesAllowAborted(msgs, failedID, false)
+}
+
+func validateRetryMessagesAllowAborted(msgs []session.WithParts, failedID string, allowAborted bool) (session.UserMessage, []session.Part, error) {
 	if len(msgs) == 0 || messageIDOf(msgs[len(msgs)-1].Info) != failedID {
 		return session.UserMessage{}, nil, errors.New("only the latest failed message can be retried")
 	}
 	failed, ok := msgs[len(msgs)-1].Info.(session.AssistantMessage)
-	if !ok || failed.Error == nil || failed.Error.Name == "MessageAbortedError" {
+	if !ok || failed.Error == nil || (!allowAborted && failed.Error.Name == "MessageAbortedError") {
 		return session.UserMessage{}, nil, errors.New("message is not a failed assistant turn")
 	}
 	for j := len(msgs) - 2; j >= 0; j-- {
@@ -147,23 +239,44 @@ func (i *Instance) validateRetryLocked(s *session.Session, failedID string) (ses
 }
 
 func (i *Instance) PromptCtx(parent context.Context, s *session.Session, in PromptInput) (session.WithParts, error) {
+	if in.UserInput {
+		// Explicit input supersedes a turn parked on a question. Resolve the
+		// old question and cancel its run BEFORE taking the session lock;
+		// otherwise the new prompt would queue behind the very question the
+		// user is trying to answer with a different instruction. Ordinary
+		// running tools are left alone: the session lock still serializes them.
+		runID, busy := i.runState(s.ID)
+		if len(i.Quest.PendingFor(s.ID)) > 0 {
+			if runID == 0 || !busy || !i.supersedeQuestionRun(s.ID, runID) {
+				return session.WithParts{}, errors.New("session is already running")
+			}
+		}
+		resumeBlockedCard(i, s.ID)
+	}
 	l := i.lock(s.ID)
 	l.Lock()
 	defer l.Unlock()
 
+	fresh, err := i.Mgr.Find(s.ID)
+	if err != nil {
+		return session.WithParts{}, err
+	}
+	*s = *fresh
 	ctx, cancel := context.WithCancel(parent)
-	i.setCancel(s.ID, cancel)
+	runID := i.beginRun(s.ID, cancel)
 	defer func() {
 		cancel()
-		i.clearCancel(s.ID)
+		i.clearCancel(s.ID, runID)
 	}()
 
-	return i.runLoop(ctx, s, in)
+	return i.runLoop(ctx, s, in, runID)
 }
 
-func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInput) (session.WithParts, error) {
-	i.SetStatus(s.ID, StatusInfo{"type": "busy"})
-	defer i.SetStatus(s.ID, StatusInfo{"type": "idle"})
+func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInput, runID uint64) (session.WithParts, error) {
+	i.setUserRun(s.ID, runID, in.UserInput)
+	defer i.setUserRun(s.ID, runID, false)
+	i.SetRunStatus(s.ID, runID, StatusInfo{"type": "busy"})
+	defer i.SetRunStatus(s.ID, runID, StatusInfo{"type": "idle"})
 
 	// re-read under the session lock so a concurrent revert/unrevert is seen
 	i.refresh(s)
@@ -274,7 +387,7 @@ func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInp
 		i.Hub.Publish("session.error", map[string]any{"sessionID": s.ID, "error": *asst.Error})
 		// a card's session that never got started leaves the card blocked,
 		// not silently in-progress with a dead session
-		if card, ok, _ := board.ForSession(store.ProjectID(i.Directory), s.ID); ok && card.ID != "" {
+		if card, ok, _ := board.ForSession(s.ProjectID, s.ID); ok && card.ID != "" {
 			markCardBlocked(i, s.ID, rerr.Error())
 		}
 		return session.WithParts{Info: asst}, rerr
@@ -400,7 +513,7 @@ func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInp
 		// SessionCompaction.due): once the estimated context reaches the
 		// window minus its reserve, summarize into a fresh summary while the
 		// summary request still fits
-		i.autoCompact(ctx, s, resolved, model, agentName)
+		i.autoCompact(ctx, s, resolved, model, agentName, runID)
 
 		// A mid-stream provider failure (connection reset by peer, truncated
 		// SSE, stall after partial output) cannot be retried inside the
@@ -432,7 +545,11 @@ func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInp
 			i.Hub.Publish("message.updated", map[string]any{"sessionID": s.ID, "info": asst})
 
 			p = newProcessor(i, s, &asst)
+			p.setRunID(runID)
 			p.runStep(ctx, resolved, model, agentName, agent, in.System, variant)
+			if ctx.Err() != nil {
+				break
+			}
 
 			if !p.failed || p.aborted || !p.retryable {
 				break
@@ -446,7 +563,7 @@ func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInp
 					errMsg = m
 				}
 			}
-			i.SetStatus(s.ID, StatusInfo{"type": "retry", "attempt": attempt + 1,
+			i.SetRunStatus(s.ID, runID, StatusInfo{"type": "retry", "attempt": attempt + 1,
 				"message": errMsg, "next": util.Now() + delay.Milliseconds()})
 			p.publishPart(session.Part{
 				ID: util.ID("prt"), SessionID: s.ID, MessageID: asst.ID, Type: "retry",
@@ -462,7 +579,7 @@ func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInp
 			if ctx.Err() != nil {
 				break
 			}
-			i.SetStatus(s.ID, StatusInfo{"type": "busy"})
+			i.SetRunStatus(s.ID, runID, StatusInfo{"type": "busy"})
 		}
 
 		stepTools = p.toolsCalled
@@ -475,7 +592,7 @@ func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInp
 		// get here: they are retried forever above.
 		if p.failed && !p.aborted {
 			errMsg := "provider error"
-			if card, ok, _ := board.ForSession(store.ProjectID(i.Directory), s.ID); ok && card.ID != "" {
+			if card, ok, _ := board.ForSession(s.ProjectID, s.ID); ok && card.ID != "" {
 				if p.msg.Error != nil {
 					if m, ok := p.msg.Error.Data["message"].(string); ok && m != "" {
 						errMsg = m
@@ -485,7 +602,7 @@ func (i *Instance) runLoop(ctx context.Context, s *session.Session, in PromptInp
 			}
 		}
 
-		if p.failed || stepTools == 0 {
+		if p.failed || stepTools == 0 || ctx.Err() != nil {
 			break
 		}
 	}

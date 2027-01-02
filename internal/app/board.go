@@ -28,6 +28,9 @@ var (
 	instMu   sync.Mutex
 	instReg  []*Instance
 	hookOnce sync.Once
+	// doneHookWork is indirect so tests can wait for the asynchronous dependency
+	// pass without changing its production scheduling behavior.
+	doneHookWork = triggerReadyCards
 )
 
 func registerInstance(i *Instance) {
@@ -44,21 +47,16 @@ func registerInstance(i *Instance) {
 }
 
 // onCardStopped aborts the agent session released by a card that was moved
-// from inprogress back to open — the "stop the agent" flow the web UI
-// confirms before dragging. The session's cancel func lives on the instance
-// that ran its prompt loop, so the abort is routed there (sessions are
-// keyed by project, so any instance of the project can look it up).
+// back to a waiting column. The cancel func lives on the instance that ran
+// the prompt loop, which may be the parent of an isolated worktree.
 func onCardStopped(projectID, sessionID string) {
-	in := instanceForProject(projectID)
+	in := InstanceForSession(sessionID, "")
 	if in == nil {
-		return
+		in = instanceForProject(projectID)
 	}
-	if s, err := in.Mgr.Find(sessionID); err == nil {
-		if w := instanceForDirectory(s.Directory); w != nil {
-			in = w
-		}
+	if in != nil {
+		in.Abort(sessionID)
 	}
-	in.Abort(sessionID)
 }
 
 func instanceForProject(projectID string) *Instance {
@@ -83,6 +81,50 @@ func instanceForDirectory(dir string) *Instance {
 	return nil
 }
 
+// InstanceForSession returns the registered runtime that owns sessionID's
+// live state. An isolated card starts through its parent instance but its
+// session directory is the worktree, so directory lookup alone can select a
+// second instance with different locks, cancellation and question services.
+// A pending question identifies its service directly; otherwise the instance
+// that registered the latest run remains the owner even after going idle.
+// directory is only a fallback for sessions that have never run here.
+func InstanceForSession(sessionID, directory string) *Instance {
+	instMu.Lock()
+	instances := append([]*Instance(nil), instReg...)
+	instMu.Unlock()
+	var sess *session.Session
+	for _, i := range instances {
+		if s, err := i.Mgr.Find(sessionID); err == nil {
+			sess = s
+			break
+		}
+	}
+	if sess == nil {
+		return nil
+	}
+	var project, preferred *Instance
+	for _, i := range instances {
+		sameProject := store.ProjectID(i.Directory) == sess.ProjectID
+		sameDirectory := i.Directory == directory || i.Directory == sess.Directory
+		if !sameProject && !sameDirectory {
+			continue
+		}
+		if project == nil && sameProject {
+			project = i
+		}
+		if preferred == nil && sameDirectory {
+			preferred = i
+		}
+		if len(i.Quest.PendingFor(sessionID)) > 0 || i.OwnsSession(sessionID) {
+			return i
+		}
+	}
+	if preferred != nil {
+		return preferred
+	}
+	return project
+}
+
 // onCardDone fires when a card lands in the done column (from any entry
 // point — agent tool, HTTP API, ACP): watchers are pinged, and every open
 // card whose blockers are now all done is started automatically (the
@@ -96,7 +138,14 @@ func onCardDone(projectID string, card board.Card) {
 	if in == nil {
 		return
 	}
-	go triggerReadyCards(in, projectID)
+	go runDoneHook(in, projectID)
+}
+
+func runDoneHook(in *Instance, projectID string) {
+	instMu.Lock()
+	work := doneHookWork
+	instMu.Unlock()
+	work(in, projectID)
 }
 
 // triggerReadyCards starts every open, unowned card whose blockers are all
@@ -105,7 +154,8 @@ func onCardDone(projectID string, card board.Card) {
 // of the chain and waits for a manual start (the empty-BlockedBy fallthrough
 // of blockersSatisfied must not read as "ready"). The project's max_running
 // cap (config board.max_running) limits how many cards run at once; cards
-// already in inprogress count against it. Manual starts are never capped.
+// already in inprogress or blocked count against it because both own an
+// active session. Manual starts are never capped.
 // Missing blocker IDs count as satisfied (a deleted blocker must not block
 // forever — Delete clears references anyway).
 func triggerReadyCards(in *Instance, projectID string) {
@@ -121,7 +171,7 @@ func triggerReadyCards(in *Instance, projectID string) {
 			if c.Column == "done" {
 				done[c.ID] = true
 			}
-			if c.Column == "inprogress" {
+			if (c.Column == "inprogress" || c.Column == "blocked") && c.SessionID != "" {
 				running++
 			}
 		}
@@ -176,11 +226,9 @@ func notifyWatchers(projectID string, card board.Card) {
 		if err != nil {
 			continue
 		}
-		// run the watcher's turn in its own instance when one exists, so its
-		// hub events reach its connected clients
-		target := in
-		if w := instanceForDirectory(sess.Directory); w != nil {
-			target = w
+		target := InstanceForSession(sess.ID, sess.Directory)
+		if target == nil {
+			target = in
 		}
 		go promptWatcher(target, sess, card)
 	}
@@ -262,9 +310,9 @@ func startCard(i *Instance, projectID, cardID string) (string, error) {
 	// move-back) and replace the link with the new session below.
 	if card.SessionID != "" {
 		if old, err := i.Mgr.Find(card.SessionID); err == nil {
-			target := i
-			if w := instanceForDirectory(old.Directory); w != nil {
-				target = w
+			target := InstanceForSession(old.ID, old.Directory)
+			if target == nil {
+				target = i
 			}
 			target.Abort(old.ID)
 		}
@@ -356,16 +404,26 @@ func startCard(i *Instance, projectID, cardID string) (string, error) {
 		}
 		parts = append(parts, b)
 	}
+	// Publish the initial runtime before launching the prompt. A fast turn can
+	// finish before this function returns; writing "running" afterwards would
+	// overwrite the idle sync and leave the card spinner stuck. The write is
+	// scoped to this session and the active column so a concurrent move or
+	// re-link cannot be overwritten either.
+	startedAt := util.Now()
+	if _, changed, err := board.SetSessionRuntime(projectID, sess.ID, []string{"inprogress", "blocked"}, board.Runtime{
+		Status:    "running",
+		StartedAt: startedAt,
+	}); err == nil && changed {
+		i.Hub.Publish("board.updated", map[string]any{"directory": i.Directory})
+	}
+	// The prompt refreshes its session after taking the run lock. Give the
+	// background run its own copy so startCard can still read sess.ID and the
+	// deferred worktree cleanup without racing that refresh.
+	promptSession := *sess
 	go func() {
-		_, _ = i.Prompt(sess, PromptInput{Agent: agentName, Model: sel, Variant: selVariant, Parts: parts})
+		_, _ = i.Prompt(&promptSession, PromptInput{Agent: agentName, Model: sel, Variant: selVariant, Parts: parts})
 	}()
 	started = true
-	// live status: the card is running from here until its session goes idle
-	_, _, _ = board.SetRuntime(projectID, cardID, board.Runtime{
-		Status:    "running",
-		StartedAt: util.Now(),
-	})
-	i.Hub.Publish("board.updated", map[string]any{"directory": i.Directory})
 	return sess.ID, nil
 }
 

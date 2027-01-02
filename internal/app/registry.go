@@ -345,13 +345,21 @@ func (i *Instance) generateTitle(s *session.Session, userParts []session.Part, r
 		return
 	}
 	fallback := shorten(text)
-	set := func(t string) {
-		s.Title = t
-		_ = i.Mgr.Save(s)
-		i.Hub.Publish("session.updated", map[string]any{"sessionID": s.ID, "info": *s})
+	// Keep the sidebar readable while generation runs. Use the same atomic
+	// read-modify-write as the generated title so this background writer cannot
+	// clobber cost/token/archive updates or a concurrent manual rename.
+	fresh, err := i.Mgr.Update(s.ID, func(u *session.Session) {
+		if u.Title != s.Title {
+			return // renamed by the user or another writer meanwhile
+		}
+		u.Title = fallback
+	})
+	if err != nil {
+		return
 	}
-	// keep the sidebar readable while generation runs
-	set(fallback)
+	if fresh.Title == fallback {
+		i.Hub.Publish("session.updated", map[string]any{"sessionID": s.ID, "info": *fresh})
+	}
 
 	title := i.smallModelTitle(text, resolved, model)
 	if title == "" {
@@ -359,7 +367,7 @@ func (i *Instance) generateTitle(s *session.Session, userParts []session.Part, r
 	}
 	// re-read + write atomically so cost/token updates (and a possible manual
 	// rename) made while generating are not clobbered by a stale save
-	fresh, err := i.Mgr.Update(s.ID, func(u *session.Session) {
+	fresh, err = i.Mgr.Update(s.ID, func(u *session.Session) {
 		if u.Title != fallback && !strings.HasPrefix(u.Title, "New session") {
 			return // renamed by the user meanwhile
 		}

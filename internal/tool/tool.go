@@ -63,8 +63,15 @@ type Ctx struct {
 	SessionID string
 	MessageID string
 	CallID    string
+	// RunID is the internal prompt generation executing this tool. It is not
+	// part of the tool's wire input; question routing uses it to identify the
+	// exact run parked on a pending question.
+	RunID     uint64
 	Directory string
 	Worktree  string
+	// ProjectID is the session's immutable board/storage project. It differs
+	// from Directory-derived lookup for isolated worktree sessions.
+	ProjectID string
 	Agent     string
 	// Variant is the thinking-effort level of the assistant turn invoking
 	// the tool. Board-card creation inherits it when no variant is passed.

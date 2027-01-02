@@ -91,8 +91,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) *apiError
 	if err != nil {
 		return err
 	}
-	in.Abort(sess.ID)
-	if err := in.Mgr.Delete(sess); err != nil {
+	if err := in.DeleteSession(sess); err != nil {
 		return badRequest(err.Error())
 	}
 	// Detach any card still linked to the deleted session, so no card keeps
@@ -123,40 +122,49 @@ func (s *Server) patchSession(w http.ResponseWriter, r *http.Request) *apiError 
 	if err := decodeBody(r, &body); err != nil {
 		return err
 	}
-	if body.Title != nil {
-		sess.Title = *body.Title
-	}
-	if body.Metadata != nil {
-		sess.Metadata = body.Metadata
-	}
-	if body.Permission != nil {
-		merged := map[string]session.PermissionRule{}
-		var order []string
-		for _, r := range sess.Permission {
-			k := r.Permission + "\x00" + r.Pattern
-			if _, ok := merged[k]; !ok {
-				order = append(order, k)
+	mutate := func(u *session.Session) {
+		if body.Title != nil {
+			u.Title = *body.Title
+		}
+		if body.Metadata != nil {
+			u.Metadata = body.Metadata
+		}
+		if body.Permission != nil {
+			merged := map[string]session.PermissionRule{}
+			var order []string
+			for _, r := range u.Permission {
+				k := r.Permission + "\x00" + r.Pattern
+				if _, ok := merged[k]; !ok {
+					order = append(order, k)
+				}
+				merged[k] = r
 			}
-			merged[k] = r
-		}
-		for _, r := range *body.Permission {
-			k := r.Permission + "\x00" + r.Pattern
-			if _, ok := merged[k]; !ok {
-				order = append(order, k)
+			for _, r := range *body.Permission {
+				k := r.Permission + "\x00" + r.Pattern
+				if _, ok := merged[k]; !ok {
+					order = append(order, k)
+				}
+				merged[k] = r
 			}
-			merged[k] = r
+			var out []session.PermissionRule
+			for _, k := range order {
+				out = append(out, merged[k])
+			}
+			u.Permission = out
 		}
-		var out []session.PermissionRule
-		for _, k := range order {
-			out = append(out, merged[k])
-		}
-		sess.Permission = out
 	}
 	if body.Time != nil && body.Time.Archived != nil {
-		sess.Time.Archived = body.Time.Archived
-	}
-	if err := in.Mgr.Save(sess); err != nil {
-		return badRequest(err.Error())
+		updated, err := in.ArchiveSession(sess, *body.Time.Archived, mutate)
+		if err != nil {
+			return badRequest(err.Error())
+		}
+		sess = updated
+	} else {
+		updated, err := in.Mgr.Update(sess.ID, mutate)
+		if err != nil {
+			return badRequest(err.Error())
+		}
+		sess = updated
 	}
 	in.Hub.Publish("session.updated", map[string]any{"sessionID": sess.ID, "info": *sess})
 	writeJSON(w, 200, sess)
@@ -325,8 +333,9 @@ func (s *Server) sessionMessage(w http.ResponseWriter, r *http.Request) *apiErro
 		return badRequest("parts are required")
 	}
 	// a composer-driven prompt: its model/variant pick updates the global
-	// last-selected model
+	// last-selected model, and explicit input resolves a blocked card
 	in2.UserPick = true
+	in2.UserInput = true
 	wp, perr := in.Prompt(sess, in2)
 	if perr != nil {
 		return badRequest(perr.Error())
@@ -348,8 +357,9 @@ func (s *Server) sessionPromptAsync(w http.ResponseWriter, r *http.Request) *api
 		return badRequest("parts are required")
 	}
 	// a composer-driven prompt: its model/variant pick updates the global
-	// last-selected model
+	// last-selected model, and explicit input resolves a blocked card
 	in2.UserPick = true
+	in2.UserInput = true
 	go func() {
 		_, _ = in.Prompt(sess, in2)
 	}()
@@ -394,7 +404,7 @@ func (s *Server) sessionShell(w http.ResponseWriter, r *http.Request) *apiError 
 	}
 	cmd := "!" + body.Command
 	raw, _ := json.Marshal(map[string]any{"type": "text", "text": cmd})
-	_, perr := in.Prompt(sess, app.PromptInput{Agent: body.Agent, Parts: []json.RawMessage{raw}})
+	_, perr := in.Prompt(sess, app.PromptInput{Agent: body.Agent, UserInput: true, Parts: []json.RawMessage{raw}})
 	if perr != nil {
 		return badRequest(perr.Error())
 	}
@@ -449,7 +459,7 @@ func (s *Server) sessionCommand(w http.ResponseWriter, r *http.Request) *apiErro
 	if body.Agent != "" {
 		agent = body.Agent
 	}
-	_, perr := in.Prompt(sess, app.PromptInput{Agent: agent, Parts: []json.RawMessage{raw}})
+	_, perr := in.Prompt(sess, app.PromptInput{Agent: agent, UserInput: true, Parts: []json.RawMessage{raw}})
 	if perr != nil {
 		return badRequest(perr.Error())
 	}

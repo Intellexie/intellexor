@@ -15,9 +15,10 @@ import (
 )
 
 type processor struct {
-	i   *Instance
-	s   *session.Session
-	msg *session.AssistantMessage
+	i     *Instance
+	s     *session.Session
+	msg   *session.AssistantMessage
+	runID uint64
 
 	text       map[string]*strings.Builder
 	textPart   map[string]*session.Part
@@ -56,6 +57,8 @@ func newProcessor(i *Instance, s *session.Session, m *session.AssistantMessage) 
 	}
 	return p
 }
+
+func (p *processor) setRunID(id uint64) { p.runID = id }
 
 // sessionRoot is the root relative paths resolve against: the session's
 // worktree when it runs isolated, else its git root.
@@ -144,7 +147,7 @@ func (p *processor) runStep(ctx context.Context, resolved *provider.Resolved, mo
 	ch, err := client.Stream(ctx, req, func(attempt int, serr *provider.StreamError, next time.Time) {
 		at := attempt + 1
 		nextMs := next.UnixMilli()
-		p.i.SetStatus(p.s.ID, StatusInfo{"type": "retry", "attempt": at, "message": serr.Message, "next": nextMs})
+		p.i.SetRunStatus(p.s.ID, p.runID, StatusInfo{"type": "retry", "attempt": at, "message": serr.Message, "next": nextMs})
 		errData := map[string]any{
 			"message": serr.Message, "isRetryable": serr.IsRetryable,
 		}
@@ -239,8 +242,12 @@ func (p *processor) runStep(ctx context.Context, resolved *provider.Resolved, mo
 			p.finishStep(ev)
 		}
 	}
-	if ctx.Err() != nil && !p.failed {
-		p.failAborted()
+	if ctx.Err() != nil {
+		if !p.failed {
+			p.failAborted()
+		} else {
+			p.aborted = true
+		}
 	}
 }
 
@@ -296,11 +303,13 @@ func (p *processor) runTool(ctx context.Context, ev provider.StreamEvent, agentN
 		SessionID: p.s.ID,
 		MessageID: p.msg.ID,
 		CallID:    callID,
+		RunID:     p.runID,
 		// tools follow the session's directory, not the instance's: an
 		// isolated session (git worktree) is prompted through the parent
 		// instance but must read, edit and run commands in its worktree
 		Directory: p.s.Directory,
 		Worktree:  sessionRoot(p.s),
+		ProjectID: p.s.ProjectID,
 		Agent:     agentName,
 		Variant:   p.variant,
 		Timezone:  p.s.Timezone,
@@ -469,7 +478,7 @@ func (p *processor) finishStep(ev provider.StreamEvent) {
 	// this the circle stays at 0% until a full page reload
 	i.Hub.Publish("session.updated", map[string]any{"sessionID": p.s.ID, "info": *p.s})
 	// the card's tokens/cost snapshot rides along (no-op without a card)
-	refreshCardRuntime(i, p.s.ID)
+	refreshCardRuntime(i, p.s.ID, p.runID)
 
 	if len(p.fileDiffs) > 0 {
 		p.flushDiffs()

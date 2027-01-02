@@ -172,6 +172,9 @@ func (c *conn) prompt(params json.RawMessage) (any, *rpcError) {
 		return nil, &rpcError{Code: -32000, Message: fmt.Sprintf("session %q not found", p.SessionID)}
 	}
 	inst := c.srv.Instance(sess.Directory)
+	if owner := app.InstanceForSession(sess.ID, sess.Directory); owner != nil {
+		inst = owner
+	}
 
 	ch := inst.Hub.Subscribe()
 	done := make(chan struct{})
@@ -188,7 +191,7 @@ func (c *conn) prompt(params json.RawMessage) (any, *rpcError) {
 		}
 	}()
 
-	in := app.PromptInput{MessageID: p.MessageID, Parts: acpPartsToParts(p.Prompt)}
+	in := app.PromptInput{MessageID: p.MessageID, UserInput: true, Parts: acpPartsToParts(p.Prompt)}
 	wp, err := inst.Prompt(sess, in)
 	inst.Hub.Unsubscribe(ch)
 	<-done

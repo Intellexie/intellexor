@@ -162,6 +162,8 @@ const S = {
   vcs: {},
   sessions: [],
   statuses: {},
+  statusRequestSeq: 0, // ignores late responses from an older workspace/reconnect
+  statusKnown: new Set(), // sessions whose idle/busy state is known from GET or SSE
   permissions: [],
   questions: [],
   providers: { all: [], default: {}, connected: [] },
@@ -625,6 +627,7 @@ function handleEvent(ev) {
       S.sessions = S.sessions.filter((s) => s.id !== p.sessionID);
       S.msgs.delete(p.sessionID);
       delete S.statuses[p.sessionID];
+      S.statusKnown.delete(p.sessionID);
       renderSidebar();
       updateTab();
       if (p.sessionID === S.current) navigate("");
@@ -639,18 +642,28 @@ function handleEvent(ev) {
       // (re)connect: session statuses may have changed while the stream was
       // down — refresh them so progress indicators (sidebar, tabs, and the
       // spinner on still-running subagent rows) reflect reality
-      get("/session/status").then((st) => {
-        S.statuses = st || {};
+      loadSessionStatuses().then((st) => {
+        if (!st) return;
+        // A successful empty map is authoritative for sessions known to this
+        // instance; linked sessions not present remain snapshot-backed until
+        // their own status event arrives (isolated owners can differ).
+        for (const c of boardCards) {
+          for (const sid of cardSessionIDs(c)) {
+            if (sessionInfo(sid)) S.statusKnown.add(sid);
+          }
+        }
         renderSidebar();
         for (const sid of viewedSessions()) updateHeaderStatus(S.sessions.find((s) => s.id === sid));
         for (const sid of viewedSessions()) renderComposerRegion(sid);
         for (const sid of viewedSessions()) renderTimeline(sid);
         renderBoard();
+        renderBoardPanel();
         renderBoardChat(); // the orchestrator chat's busy state may have changed
         updateTab();
-      }).catch(() => {});
+      });
       break;
     case "session.status": {
+      S.statusKnown.add(p.sessionID); // SSE proves this session's state, not every session's
       if (p.status && p.status.type === "idle") {
         // record whether the session was really working before the entry is
         // wiped — session.idle needs it to decide on the completion chime
@@ -672,8 +685,7 @@ function handleEvent(ev) {
         if (vsid === p.sessionID) updateThinkingIndicator(vsid);
         else if (taskChildOf(vsid, p.sessionID)) updateTaskRows(tlInner(vsid), vsid, p.sessionID);
       }
-      updateBoardSpinners(); // in-progress cards show a spinner while their session is busy
-      updateBoardPanelSpinners();
+      refreshCardSessionViews(p.sessionID);
       if (p.sessionID === boardChatSessionId()) {
         updateBoardChatThinking(); // thinking indicator + stop button
         updateBoardChatChrome();
@@ -685,6 +697,7 @@ function handleEvent(ev) {
       break;
     }
     case "session.idle": {
+      S.statusKnown.add(p.sessionID); // an idle event is authoritative for this session
       // the idle session.status always precedes this event and has already
       // cleared S.statuses — the recorded bit is the only reliable signal
       // (the sessionBusy fallback covers an idle event without a status)
@@ -706,8 +719,7 @@ function handleEvent(ev) {
           if (taskChildOf(vsid, p.sessionID)) updateTaskRows(tlInner(vsid), vsid, p.sessionID);
         }
       }
-      updateBoardSpinners(); // clear the spinner on the card this session was working on
-      updateBoardPanelSpinners();
+      refreshCardSessionViews(p.sessionID);
       if (p.sessionID === boardChatSessionId()) {
         renderBoardChat(); // clear the thinking indicator + settle the last row
         updateBoardChatChrome();
@@ -737,6 +749,8 @@ function handleEvent(ev) {
     case "message.updated": {
       const store = msgStore(p.sessionID);
       const info = p.info;
+      const previous = store.info[info.id];
+      const wasCompleted = !!(previous && previous.time && previous.time.completed);
       // updates to messages older than the loaded window are ignored —
       // pushing them would append out of order at the end of the timeline
       if (store.info[info.id] === undefined && store.order.length && info.id < store.order[0]) {
@@ -757,7 +771,17 @@ function handleEvent(ev) {
       if (info.role === "user" && p.sessionID !== S.current) {
         S.unseen.add(p.sessionID);
         updateSidebarRow(p.sessionID); // unseen dot
+      } else if (info.role === "assistant" && info.time && info.time.completed && !wasCompleted && previous &&
+          !/^tool[-_]calls?$/.test(info.finish || "") && !info.error && !info.summary &&
+          !isViewed(p.sessionID) && p.sessionID !== boardChatSessionId()) {
+        // Only a terminal text response marks a background session unseen.
+        // Tool-call steps also set time.completed, but the run continues and
+        // its final summary arrives in a later assistant message.
+        S.unseen.add(p.sessionID);
+        updateSidebarRow(p.sessionID); // also refreshes the session tabs
       }
+      if (isViewed(p.sessionID)) updateThinkingIndicator(p.sessionID);
+      if (p.sessionID === boardChatSessionId()) updateBoardChatThinking();
       break;
     }
     case "message.part.updated": {
@@ -791,6 +815,7 @@ function handleEvent(ev) {
             if (tl && scrollStick(p.sessionID)) tl.scrollTop = tl.scrollHeight;
           }
         } else {
+          updateThinkingIndicator(p.sessionID);
           const tl = tlEl(p.sessionID);
           if (tl && scrollStick(p.sessionID)) tl.scrollTop = tl.scrollHeight;
         }
@@ -805,6 +830,7 @@ function handleEvent(ev) {
             if (tl && boardChatNearBottom(tl)) tl.scrollTop = tl.scrollHeight;
           }
         } else {
+          updateBoardChatThinking();
           const tl = $("#board-chat-timeline");
           if (tl && boardChatNearBottom(tl)) tl.scrollTop = tl.scrollHeight;
         }
@@ -859,19 +885,20 @@ function handleEvent(ev) {
       S.permissions = S.permissions.filter((r) => r.id !== p.id);
       S.permissions.push(p);
       updateSidebarRow(p.sessionID); // permission dot
+      refreshCardSessionViews(p.sessionID);
       for (const sid of viewedSessions()) if (isDockSession(p.sessionID, sid)) renderComposerRegion(sid);
       break;
     case "permission.replied":
       S.permissions = S.permissions.filter((r) => r.id !== p.requestID);
       updateSidebarRow(p.sessionID);
+      refreshCardSessionViews(p.sessionID);
       for (const sid of viewedSessions()) if (isDockSession(p.sessionID, sid)) renderComposerRegion(sid);
       break;
     case "question.asked": {
       S.questions.push(p);
       updateSidebarRow(p.sessionID);
       renderTabs(); // pulsating tab + favicon badge
-      updateBoardSpinners(); // pulsating card
-      updateBoardPanelSpinners();
+      refreshCardSessionViews(p.sessionID);
       updateTab();
       for (const sid of viewedSessions()) if (isDockSession(p.sessionID, sid)) renderComposerRegion(sid);
       // the agent is blocked and needs the user — chime (same unlock rules
@@ -884,8 +911,7 @@ function handleEvent(ev) {
       S.questions = S.questions.filter((q) => q.id !== p.requestID);
       updateSidebarRow(p.sessionID);
       renderTabs();
-      updateBoardSpinners();
-      updateBoardPanelSpinners();
+      refreshCardSessionViews(p.sessionID);
       updateTab();
       for (const sid of viewedSessions()) if (isDockSession(p.sessionID, sid)) renderComposerRegion(sid);
       break;
@@ -932,6 +958,76 @@ function isDockSession(sessionID, sid) {
 function sessionBusy(sessionID) {
   const st = S.statuses[sessionID];
   return !!(st && st.type !== "idle");
+}
+
+// Fetch the authoritative busy-session map for the current workspace. The
+// sequence guard prevents a slow response from an older workspace or
+// reconnect from replacing newer live state.
+async function loadSessionStatuses() {
+  const seq = ++S.statusRequestSeq;
+  const dir = currentDir();
+  try {
+    const statuses = await get("/session/status") || {};
+    if (seq !== S.statusRequestSeq || dir !== currentDir()) return null;
+    S.statuses = statuses;
+    for (const sid of Object.keys(statuses)) S.statusKnown.add(sid);
+    return statuses;
+  } catch {
+    return null;
+  }
+}
+
+// Sessions whose state is represented by a card. A card can have both its
+// worker and a review session; either one running makes the card active.
+function cardSessionIDs(c) {
+  return [c.sessionID, c.reviewSessionID].filter(Boolean);
+}
+
+function cardSessionBusy(c) {
+  return cardSessionIDs(c).some((sid) => sessionBusy(sid));
+}
+
+function cardSessionWaiting(c) {
+  return cardSessionIDs(c).some((sid) => sessionWaiting(sid) ||
+    S.permissions.some((p) => p.sessionID === sid));
+}
+
+function cardHasSession(c, sessionID) {
+  return !!sessionID && cardSessionIDs(c).includes(sessionID);
+}
+
+function boardHasSession(sessionID) {
+  return boardCards.some((c) => cardHasSession(c, sessionID));
+}
+
+// Refresh every card representation after a linked session's live state
+// changes. The keyed board renderer only rebuilds cards whose effective
+// status changed; the board chat and unrelated cards are left alone.
+function refreshCardSessionViews(sessionID) {
+  if (!boardHasSession(sessionID)) return;
+  renderBoard();
+  renderBoardPanel();
+  updateBoardSpinners();
+  updateBoardPanelSpinners();
+}
+
+// Effective card status for rendering. S.statuses is the same live source as
+// the session tabs and Stop button; the persisted card status is only a
+// fallback until that linked session's state is known. In particular, a stale
+// idle snapshot must not hide a busy session, and a stale running snapshot
+// must not survive a known-idle session.
+function cardDisplayStatus(c) {
+  if (cardSessionWaiting(c)) return "waiting";
+  if (cardSessionBusy(c)) return "running";
+  const ids = cardSessionIDs(c);
+  if (ids.some((sid) => S.statusKnown.has(sid))) {
+    // Provider failures remain visible after their run goes idle. A blocked
+    // column is an attention state, not proof that the session is running.
+    if (c.status === "blocked" || c.status === "error") return c.status;
+    if (c.column === "blocked") return "waiting";
+    return "";
+  }
+  return c.status || "";
 }
 
 // True while the session is blocked on a pending question tool call — the
@@ -1161,6 +1257,7 @@ function renderStreamingText() {
       continue;
     }
     if (painted) {
+      updateThinkingIndicator(sid);
       const tl = tlEl(sid);
       if (tl && scrollStick(sid)) tl.scrollTop = tl.scrollHeight;
     }
@@ -1658,6 +1755,13 @@ function renderTabs() {
   boardTab.title = "Kanban board";
   boardTab.appendChild(el("span", "tab-icon", ICONS.board));
   boardTab.appendChild(el("span", "tab-title", "Board"));
+  const blockedCount = boardCardsIn("blocked").length;
+  if (blockedCount) {
+    const badge = el("span", "tab-attention", String(blockedCount));
+    badge.title = `${blockedCount} blocked card${blockedCount === 1 ? "" : "s"} need${blockedCount === 1 ? "s" : ""} your attention`;
+    boardTab.appendChild(badge);
+    boardTab.classList.add("has-attention");
+  }
   boardTab.onclick = () => navigate("/board");
   bar.appendChild(boardTab);
   for (const sid of S.tabs) {
@@ -1893,6 +1997,8 @@ async function switchWorkspace(dir) {
   S.sessions = [];
   S.msgs = new Map();
   S.statuses = {};
+  S.statusKnown = new Set();
+  S.statusRequestSeq++; // invalidate status requests for the old workspace
   S.alarms = {};
   S.errored = new Set();
   S.unseen = new Set();
@@ -1908,6 +2014,8 @@ async function switchWorkspace(dir) {
   S.model = JSON.parse(wsGet("model") || "null");
   S.agent = wsGet("agent") || "build";
   boardCards = [];
+  boardColByCard = {}; // card ids are workspace-scoped; don't compare across workspaces
+  boardLoadSeq++; // invalidate requests still in flight for the old workspace
   cronJobs = [];
   if (S.es) { S.es.close(); S.es = null; } // web-mode SSE is per-directory
   loadTabs(); // the new workspace's own tab list
@@ -1928,14 +2036,14 @@ async function switchWorkspace(dir) {
   }
   loadTabs(); // filter again now that sessions exist
   loadAlarms().catch(() => {});
-  try { S.statuses = await get("/session/status") || {}; } catch {}
+  await loadSessionStatuses();
   try { S.permissions = await get("/permission") || []; } catch {}
   try { S.questions = await get("/question") || []; } catch {}
   await refreshProviders();
   await loadAgents();
   loadCommands();
   loadCron().catch(() => {});
-  if (S.boardPanelOpen) loadBoard().catch(() => {});
+  loadBoard().catch(() => {}); // refresh cards and attention badges in every layout
 
   // restore this workspace's last open chat (no hashchange event — route()
   // below picks it up; openTab inside route re-opens its tab)
@@ -2155,9 +2263,11 @@ function initSidebar() {
 // between the rail and the sidebar, so while it is open the sidebar is
 // collapsed — transiently, the user's sidebar preference comes back on close.
 
-// In Progress first — active work is what you glance at — then Open. Done is
-// intentionally absent: the panel is a working queue, not an archive.
+// Blocked first — these cards need the user before work can continue. Then
+// active work and the waiting queue. Done is intentionally absent: the panel
+// is a working queue, not an archive.
 const BOARD_PANEL_COLUMNS = [
+  { id: "blocked", label: "Needs Attention" },
   { id: "inprogress", label: "In Progress" },
   { id: "review", label: "Review" },
   { id: "open", label: "Open" },
@@ -2282,7 +2392,7 @@ function updateBoardPanelSpinners() {
   if (!list || !S.boardPanelOpen) return;
   list.querySelectorAll(".board-panel-card[data-id]").forEach((row) => {
     const c = boardCardById(row.dataset.id);
-    const want = !!(c && c.column === "inprogress" && c.sessionID && sessionBusy(c.sessionID));
+    const want = !!(c && cardSessionBusy(c));
     const has = !!row.querySelector("span.spinner");
     if (want !== has) {
       if (want) row.appendChild(el("span", "spinner", ICONS.spinner));
@@ -2291,11 +2401,27 @@ function updateBoardPanelSpinners() {
         if (sp) sp.remove();
       }
     }
-    row.classList.toggle("pulse", !!(c && c.sessionID && sessionWaiting(c.sessionID)));
+    row.classList.toggle("pulse", !!(c && (c.column === "blocked" || (c.sessionID && sessionWaiting(c.sessionID)))));
   });
 }
 
+function updateBoardAttention() {
+  const blocked = boardCardsIn("blocked").length;
+  const attention = $("#board-attention-count");
+  if (attention) {
+    attention.textContent = blocked ? String(blocked) : "";
+    attention.hidden = !blocked;
+    attention.title = blocked === 1 ? "1 card needs your attention" : `${blocked} cards need your attention`;
+  }
+  const railButton = $("#rail-board-panel");
+  if (railButton) {
+    railButton.classList.toggle("has-attention", blocked > 0);
+    railButton.title = blocked ? `${blocked} blocked card${blocked === 1 ? "" : "s"} need${blocked === 1 ? "s" : ""} your attention — toggle cards panel` : "Toggle cards panel";
+  }
+}
+
 function renderBoardPanel() {
+  updateBoardAttention();
   const list = $("#board-panel-list");
   if (!list || !S.boardPanelOpen) return;
   hideBoardPanelTip();
@@ -2313,18 +2439,19 @@ function renderBoardPanel() {
     for (const c of cards) {
       const row = el("div", "board-panel-card");
       row.dataset.id = c.id;
-      // attention pulse while the linked session is blocked on a question
-      if (c.sessionID && sessionWaiting(c.sessionID)) row.classList.add("pulse");
-      row.appendChild(el("span", "board-panel-dot" + (col.id === "inprogress" ? " inprogress" : "")));
+      // attention pulse while the card needs user input (including manual
+      // blocked moves and dismissed questions, which have no pending request)
+      if (c.column === "blocked" || (c.sessionID && sessionWaiting(c.sessionID))) row.classList.add("pulse");
+      row.appendChild(el("span", "board-panel-dot" + (col.id === "inprogress" ? " inprogress" : col.id === "blocked" ? " blocked" : "")));
       row.appendChild(el("span", "kanban-card-id", "#" + esc(c.id)));
       row.appendChild(el("span", "board-panel-card-title", esc(c.title)));
       // scheduled start: same clock emoji + time as the board cards
       if (c.startAt) {
         row.appendChild(el("span", "board-panel-schedule", "🕐 " + esc(fmtSchedule(c.startAt))));
       }
-      // same busy indicator as the board cards: spinner while the linked
-      // session is actively working on this in-progress card
-      if (c.column === "inprogress" && c.sessionID && sessionBusy(c.sessionID)) {
+      // same busy indicator as the board cards: any linked worker or review
+      // session that is active makes the card active, regardless of its column
+      if (cardSessionBusy(c)) {
         row.appendChild(el("span", "spinner", ICONS.spinner));
       }
       row.onclick = () => {
@@ -3824,9 +3951,10 @@ async function renderTimeline(sid) {
     (st.type === "busy" && curInfo && curInfo.time && !!curInfo.time.compacting));
   const think = buildThinkingBlock(st, {
     compacting,
-    // busy only shows a row when the tail block has no visible content yet;
-    // retry and compacting always show
-    hidden: !!st && st.type === "busy" && !compacting && lastBlockHasText(store),
+    // Hide only while the tail is actively streaming or running a tool. After
+    // a tool completes and before the next model delta, keep Thinking visible
+    // so the between-step request does not look like a stalled session.
+    hidden: !!st && st.type === "busy" && !compacting && tailIsActivelyStreaming(store),
     runMeta: thinkMeta(currentRunLabel(store)),
   });
   if (think) inner.appendChild(think);
@@ -3845,14 +3973,17 @@ async function renderTimeline(sid) {
   }
 }
 
-function lastBlockHasText(store) {
-  for (let i = store.order.length - 1; i >= 0; i--) {
-    const info = store.info[store.order[i]];
-    if (info && info.role === "user") return false;
-    const parts = Object.values(store.parts[store.order[i]] || {});
-    for (const p of parts) {
-      if ((p.type === "text" || p.type === "tool" || p.type === "reasoning")) return true;
-    }
+// True when the tail assistant message is actively producing visible output.
+// Between steps (after a tool result, before the next delta) this is false, so
+// the Thinking row stays visible instead of making the session look stalled.
+function tailIsActivelyStreaming(store) {
+  const mid = store.order[store.order.length - 1];
+  const info = store.info[mid];
+  if (!info || info.role !== "assistant") return false;
+  const parts = Object.values(store.parts[mid] || {});
+  for (const p of parts) {
+    if (p.type === "tool" && p.state && (p.state.status === "running" || p.state.status === "pending")) return true;
+    if ((p.type === "text" || p.type === "reasoning") && S.streaming.has(p.id)) return true;
   }
   return false;
 }
@@ -3918,7 +4049,7 @@ function updateThinkingIndicator(sid) {
     (st.type === "busy" && curInfo && curInfo.time && !!curInfo.time.compacting));
   updateThinkingIndicatorFor(inner, sid, {
     compacting,
-    hidden: !!st && st.type === "busy" && !compacting && lastBlockHasText(store),
+    hidden: !!st && st.type === "busy" && !compacting && tailIsActivelyStreaming(store),
     runMeta: thinkMeta(currentRunLabel(store)),
   });
 }
@@ -3932,7 +4063,7 @@ function updateBoardChatThinking() {
   const st = sid ? S.statuses[sid] : null;
   updateThinkingIndicatorFor(inner, sid, {
     compacting: !!st && st.type === "compact",
-    hidden: !!st && st.type === "busy" && (!store || lastBlockHasText(store)),
+    hidden: !!st && st.type === "busy" && !!store && tailIsActivelyStreaming(store),
     stick: (tl) => boardChatNearBottom(tl),
   });
 }
@@ -4537,6 +4668,7 @@ const BOARD_COLUMNS = [
   { id: "planning", label: "Planning" },
   { id: "open", label: "Open" },
   { id: "inprogress", label: "In Progress" },
+  { id: "blocked", label: "Blocked" },
   { id: "review", label: "Review" },
   { id: "done", label: "Done" },
 ];
@@ -4558,6 +4690,7 @@ function setBoardCollapsed(id, collapsed) {
 }
 
 let boardCards = [];
+let boardLoadSeq = 0;
 
 // The unsaved "Add card…" draft (text + attachments) lives here, not in the
 // column's closure: renderBoard() reuses column nodes across updates, but a
@@ -4592,21 +4725,29 @@ async function trackStartedCards(cards) {
 }
 
 async function loadBoard() {
+  // board.updated can arrive in bursts (start, busy, usage, idle). Only the
+  // newest request may replace boardCards: an older, slower response must not
+  // restore a stale "running" snapshot after the idle update has arrived.
+  const seq = ++boardLoadSeq;
   try {
     const cards = (await get("/board")) || [];
+    if (seq !== boardLoadSeq) return;
     await trackStartedCards(cards);
+    if (seq !== boardLoadSeq) return;
     boardCards = cards;
   } catch {
+    if (seq !== boardLoadSeq) return;
     boardCards = [];
   }
-  renderBoardPanel(); // keep the side panel in sync wherever the board changes
+  renderBoardPanel(); // keep the side panel and attention badges in sync
+  renderTabs(); // blocked-count badge on the fixed Board tab
 }
 
 async function renderBoardView(main) {
   const header = el("header", "chat-header");
   header.appendChild(el("div", "title", "Board"));
   header.appendChild(el("div", "spacer"));
-  header.appendChild(el("span", "board-hint", "Drag cards to move · click a card for details · drag ⌖ onto a waiting card to link · double-click a waiting card title to edit"));
+  header.appendChild(el("span", "board-hint", "Drag cards to move · Blocked cards need your input · click a card for details · drag ⌖ onto a waiting card to link · double-click a waiting card title to edit"));
   header.appendChild(buildBoardActions());
   const addBtn = el("button", "btn secondary board-add", ICONS.plus + "<span>Add card</span>");
   addBtn.title = "Create a new card in Open";
@@ -4831,7 +4972,11 @@ function buildBoardChatComposer() {
   const send = el("button", "c-btn send", ICONS.up);
   send.id = "board-chat-send";
   send.title = "Send";
-  send.onclick = () => (boardChatBusy() ? boardChatAbort() : boardChatSend());
+  send.onclick = () => {
+    const sid = boardChatSessionId();
+    const canSend = boardChatBusy() && sid && sessionWaiting(sid);
+    return boardChatBusy() && !canSend ? boardChatAbort() : boardChatSend();
+  };
   row.append(hint, send);
   wrap.appendChild(row);
   setTimeout(() => autosize(ta), 0);
@@ -5003,7 +5148,7 @@ function renderBoardChat(forceBottom) {
     const st = S.statuses[sid];
     const think = buildThinkingBlock(st, {
       compacting: !!st && st.type === "compact",
-      hidden: !!st && st.type === "busy" && (!store || lastBlockHasText(store)),
+      hidden: !!st && st.type === "busy" && !!store && tailIsActivelyStreaming(store),
     });
     if (think) inner.appendChild(think);
   } else if (boardChatLoaded) {
@@ -5021,11 +5166,14 @@ function renderBoardChat(forceBottom) {
 // Send/stop button and header spinner follow the busy state.
 function updateBoardChatChrome() {
   const busy = boardChatBusy();
+  const sid = boardChatSessionId();
+  const canSend = busy && sid && sessionWaiting(sid);
   const send = $("#board-chat-send");
   if (send) {
-    send.className = "c-btn " + (busy ? "stop" : "send");
-    send.innerHTML = busy ? ICONS.stop : ICONS.up;
-    send.title = busy ? "Stop" : "Send";
+    send.className = "c-btn " + (busy && !canSend ? "stop" : "send");
+    send.innerHTML = busy && !canSend ? ICONS.stop : ICONS.up;
+    send.title = canSend ? "Send a new instruction (supersedes the question)" : busy ? "Stop" : "Send";
+    send.onclick = () => (busy && !canSend ? boardChatAbort() : boardChatSend());
   }
   const spin = $("#board-chat-spin");
   if (spin) spin.style.display = busy ? "" : "none";
@@ -5079,6 +5227,7 @@ function renderBoardChatStreaming() {
     return;
   }
   if (!touched) return;
+  updateBoardChatThinking();
   const tl = $("#board-chat-timeline");
   if (tl && boardChatNearBottom(tl)) tl.scrollTop = tl.scrollHeight;
 }
@@ -5587,7 +5736,7 @@ function updateBoardSpinners() {
   if (!board) return;
   board.querySelectorAll(".kanban-card[data-id]").forEach((card) => {
     const c = boardCardById(card.dataset.id);
-    const want = !!(c && c.column === "inprogress" && c.sessionID && sessionBusy(c.sessionID));
+    const want = !!(c && cardSessionBusy(c));
     const head = card.querySelector(".kanban-card-head");
     if (!head) return;
     const has = !!head.querySelector(":scope > span.spinner");
@@ -5598,17 +5747,18 @@ function updateBoardSpinners() {
         if (sp) sp.remove();
       }
     }
-    card.classList.toggle("pulse", !!(c && c.sessionID && sessionWaiting(c.sessionID)));
+    card.classList.toggle("pulse", !!(c && (c.column === "blocked" || (c.sessionID && sessionWaiting(c.sessionID)))));
   });
 }
 
 // Content signature of a card: everything boardCardNode renders. `order` is
 // excluded — a pure reordering is handled by moving nodes, not rebuilding
-// them. Kept on the node as data-sig so reconciliation can skip cards whose
-// rendered output cannot have changed.
+// them. The effective status is included because it comes from live session
+// state rather than the persisted card payload. Kept on the node as data-sig
+// so reconciliation can skip cards whose rendered output cannot have changed.
 function boardCardSig(c) {
   const { order, ...rest } = c;
-  return JSON.stringify(rest);
+  return JSON.stringify({ ...rest, displayStatus: cardDisplayStatus(c), displayBusy: cardSessionBusy(c) });
 }
 
 // Keyed reconciliation of one column's card list — the same idea as a keyed
@@ -5900,14 +6050,21 @@ function fmtCardUsage(cost, tokens) {
 // The card's live status row: running (with elapsed time), waiting for
 // input, blocked (provider failure) — plus the usage snapshot.
 function boardStatusRow(c) {
-  const st = c.status || "idle";
-  if (st === "idle" && !c.cost && !c.tokens) return null;
+  const st = cardDisplayStatus(c);
+  // Done is a column state, not a runtime label. Keep usage if present, but
+  // never print a redundant (and potentially stale) "idle" status there.
+  if (!st || st === "idle") {
+    if (!c.cost && !c.tokens) return null;
+    const usageOnly = el("div", "kanban-card-status");
+    const usage = fmtCardUsage(c.cost, c.tokens);
+    if (usage) usageOnly.appendChild(el("span", "kanban-card-usage", usage));
+    return usageOnly;
+  }
   const row = el("div", "kanban-card-status status-" + st);
   let label = "";
   if (st === "running") label = `<span class="spinner">${ICONS.spinner}</span><span>running${c.startedAt ? " · " + fmtElapsed(c.startedAt) : ""}</span>`;
   else if (st === "waiting") label = `<span>⏳ ${esc(c.statusText || "waiting for input")}</span>`;
   else if (st === "blocked" || st === "error") label = `<span title="${esc(c.statusText || "")}">⛔ ${esc(c.statusText || st)}</span>`;
-  else label = "<span>idle</span>";
   row.innerHTML = label;
   const usage = fmtCardUsage(c.cost, c.tokens);
   if (usage) row.appendChild(el("span", "kanban-card-usage", usage));
@@ -5918,13 +6075,13 @@ function boardCardNode(c) {
   const card = el("div", "kanban-card");
   card.draggable = true;
   card.dataset.id = c.id;
-  // the linked session is blocked on a question — pulse the card until the
-  // user answers (kept in sync by updateBoardSpinners between rebuilds)
-  if (c.sessionID && sessionWaiting(c.sessionID)) card.classList.add("pulse");
+  // the linked session is blocked on a question or the card was explicitly
+  // moved to Blocked — pulse until the user responds and work resumes
+  if (c.column === "blocked" || (c.sessionID && sessionWaiting(c.sessionID))) card.classList.add("pulse");
   const head = el("div", "kanban-card-head");
-  // same busy indicator as the session tabs: a spinner while the linked
-  // session is actively working on this in-progress card
-  if (c.column === "inprogress" && c.sessionID && sessionBusy(c.sessionID)) {
+  // same busy indicator as the session tabs: any linked worker or review
+  // session that is active makes the card active, regardless of its column
+  if (cardSessionBusy(c)) {
     head.appendChild(el("span", "spinner", ICONS.spinner));
   }
   // short numeric ID so cards are easy to reference (links, chat, commits)
@@ -5964,7 +6121,8 @@ function boardCardNode(c) {
     }
   }
 
-  // live status: running/waiting/blocked plus tokens/cost
+  // Live status comes from the same session-status source as the tabs and
+  // Stop button, with the persisted snapshot only as an unloaded-session fallback.
   const statusRow = boardStatusRow(c);
   if (statusRow) card.appendChild(statusRow);
 
@@ -6036,7 +6194,7 @@ function boardCardNode(c) {
   }
   if (c.sessionID) {
     const view = el("button", "kanban-card-btn", ICONS.eye + "<span>View</span>");
-    view.title = "Open the session working on this card";
+    view.title = c.column === "blocked" ? "Open the session and respond to unblock this card" : "Open the session working on this card";
     view.onclick = (e) => { e.stopPropagation(); viewCard(c); };
     actions.appendChild(view);
     // A waiting card that was moved back from In Progress keeps its session
@@ -6592,8 +6750,9 @@ function openCardDetailsModal(c) {
     // column + live status pills
     const head = el("div", "card-detail-head");
     head.appendChild(el("span", "card-detail-pill", esc(col ? col.label : c.column)));
-    if (c.status && c.status !== "idle") {
-      head.appendChild(el("span", "card-detail-pill status-" + c.status, esc(c.status)));
+    const displayStatus = cardDisplayStatus(c);
+    if (displayStatus && displayStatus !== "idle") {
+      head.appendChild(el("span", "card-detail-pill status-" + displayStatus, esc(displayStatus)));
     }
     modal.appendChild(head);
 
@@ -6640,8 +6799,9 @@ function openCardDetailsModal(c) {
 
     const actions = el("div", "m-actions");
     if (c.sessionID) {
+      const blocked = c.column === "blocked";
       const view = el("button", "btn ghost", ICONS.eye + "<span>View session</span>");
-      view.title = "Open the session working on this card";
+      view.title = blocked ? "Open the session and respond to unblock this card" : "Open the session working on this card";
       view.onclick = () => { ov.remove(); viewCard(c); };
       actions.appendChild(view);
       // waiting cards keep the link of a moved-back run — offer the unlink
@@ -6711,14 +6871,21 @@ async function moveBoardCard(id, column, beforeID) {
     const curIdx = boardCardsIn(column).findIndex((x) => x.id === id);
     if (curIdx === targetIdx) return; // dropped back where it was
   }
-  // Leaving In Progress — to Done, or back to a waiting column — stops the
-  // agent working on the card, so ask before pulling the rug out from under
-  // it.
-  if (card.column === "inprogress" && (column === "done" || isWaitingCol(column))) {
+  // Moving an active card back to a waiting column aborts its agent. Moving
+  // it to Done keeps the session link and does not abort, so use a separate
+  // completion confirmation rather than claiming the run will stop.
+  if ((card.column === "inprogress" || card.column === "blocked") && isWaitingCol(column)) {
     const ok = await confirmModal(
       "Stop the agent?",
-      `Moving card #${esc(card.id)} "${esc(card.title)}" from In Progress to ${column === "done" ? "Done" : column === "open" ? "Open" : "Planning"} will stop the agent. Are you sure you want to stop the current progress?`,
+      `Moving card #${esc(card.id)} "${esc(card.title)}" from ${card.column === "blocked" ? "Blocked" : "In Progress"} to ${column === "open" ? "Open" : "Planning"} will stop the agent. Are you sure you want to stop the current progress?`,
       "Stop & move"
+    );
+    if (!ok) return;
+  } else if ((card.column === "inprogress" || card.column === "blocked") && column === "done") {
+    const ok = await confirmModal(
+      "Mark card done?",
+      `Move card #${esc(card.id)} "${esc(card.title)}" to Done? The session link is kept for viewing; this does not abort a run that is still active.`,
+      "Mark done"
     );
     if (!ok) return;
   }
@@ -7318,6 +7485,7 @@ function buildComposerRegion(region, sid) {
   actions.appendChild(sp);
 
   const busy = isBusy(sid);
+  const waiting = sessionWaiting(sid);
   if (window.IntellexorMic) {
     const micRecording = IntellexorMic.state() === "recording" && IntellexorMic.targets(sid);
     const micBtn = el("button", "c-btn mic-btn" + (micRecording ? " recording" : ""), ICONS.mic);
@@ -7325,9 +7493,13 @@ function buildComposerRegion(region, sid) {
     micBtn.onclick = () => IntellexorMic.toggle(micBtn.closest(".composer-region"));
     actions.appendChild(micBtn);
   }
-  const send = el("button", "c-btn send-btn " + (busy ? "stop" : "send"), busy ? ICONS.stop : ICONS.up);
-  send.title = busy ? "Stop" : "Send";
-  send.onclick = () => (busy ? abort(sid) : doSend(sid));
+  // A pending question still allows Send: a new instruction explicitly
+  // supersedes the old question and unblocks a linked card. Other busy runs
+  // keep the usual Stop button.
+  const canSend = busy && waiting;
+  const send = el("button", "c-btn send-btn " + (busy && !canSend ? "stop" : "send"), busy && !canSend ? ICONS.stop : ICONS.up);
+  send.title = canSend ? "Send a new instruction (supersedes the question)" : busy ? "Stop" : "Send";
+  send.onclick = () => (busy && !canSend ? abort(sid) : doSend(sid));
   actions.appendChild(send);
   comp.appendChild(actions);
 
@@ -7356,10 +7528,11 @@ function updateComposerChrome() {
     const send = region.querySelector(".send-btn");
     if (!send) continue;
     const busy = isBusy(sid);
-    send.className = "c-btn send-btn " + (busy ? "stop" : "send");
-    send.innerHTML = busy ? ICONS.stop : ICONS.up;
-    send.title = busy ? "Stop" : "Send";
-    send.onclick = () => (busy ? abort(sid) : doSend(sid));
+    const canSend = busy && sessionWaiting(sid);
+    send.className = "c-btn send-btn " + (busy && !canSend ? "stop" : "send");
+    send.innerHTML = busy && !canSend ? ICONS.stop : ICONS.up;
+    send.title = canSend ? "Send a new instruction (supersedes the question)" : busy ? "Stop" : "Send";
+    send.onclick = () => (busy && !canSend ? abort(sid) : doSend(sid));
   }
 }
 
@@ -9455,6 +9628,7 @@ async function loadSession(sid) {
       S.sessions = S.sessions.filter((s) => s.id !== sid);
       S.msgs.delete(sid);
       delete S.statuses[sid];
+      S.statusKnown.delete(sid);
       renderSidebar();
       if (sid === S.current) navigate("");
       return;
@@ -9493,7 +9667,7 @@ async function boot() {
     })
     .catch((e) => { toast(e.message, true); });
   const alarmsP = loadAlarms().catch(() => {});
-  const statusesP = get("/session/status").then((v) => { S.statuses = v || {}; }).catch(() => {});
+  const statusesP = loadSessionStatuses();
   const permissionsP = get("/permission").then((v) => { S.permissions = v || []; }).catch(() => {});
   const questionsP = get("/question").then((v) => { S.questions = v || []; }).catch(() => {});
   const providersP = refreshProviders();
@@ -9552,7 +9726,7 @@ async function boot() {
   initSidebar();
   initBoardPanel();
   initRail();
-  if (S.boardPanelOpen) loadBoard(); // seed the panel with cards on boot
+  loadBoard(); // seed the panel and attention badges, even while it is closed
   // keep drawer/backdrop correct across the breakpoint, and rebuild the
   // composer row once when the mobile/desktop layout flips (the mobile row
   // collapses effort+branch into the burger popup). Without an explicit

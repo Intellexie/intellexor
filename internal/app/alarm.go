@@ -115,9 +115,9 @@ func fireAlarm(i *Instance, a alarm.Alarm) {
 	if err != nil {
 		return
 	}
-	target := i
-	if w := instanceForDirectory(sess.Directory); w != nil {
-		target = w
+	target := InstanceForSession(sess.ID, sess.Directory)
+	if target == nil {
+		target = i
 	}
 	text := "alarm-triggered"
 	if a.Note != "" {

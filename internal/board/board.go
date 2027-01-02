@@ -18,10 +18,12 @@ import (
 )
 
 // Columns of the board, in display order. Planning sits before open: it
-// holds ideas not yet ready to be picked up. Review sits between
-// in-progress and done: a card whose session went idle lands there for
-// inspection (optionally by a review agent) before it counts as done.
-var Columns = []string{"planning", "open", "inprogress", "review", "done"}
+// holds ideas not yet ready to be picked up. Blocked sits between
+// in-progress and review: an active card whose session needs the user's
+// input before work can continue. Review sits before done: a card whose
+// session went idle lands there for inspection (optionally by a review
+// agent) before it counts as done.
+var Columns = []string{"planning", "open", "inprogress", "blocked", "review", "done"}
 
 // IsWaiting reports whether the column holds cards that have not started
 // yet — planning and open. Only waiting cards can be linked to a session,
@@ -60,13 +62,12 @@ var ErrBadSession = errors.New("only cards waiting in the planning or open colum
 // to notify watcher sessions.
 var OnMovedToDone func(projectID string, card Card)
 
-// OnStopped, when set, is called after a card is moved from inprogress back
-// to a waiting column (planning or open) — the "stop the agent" flow. The
-// card's session link is cleared (a card back in a waiting column is
-// waiting and unowned again, so it can be started fresh) and the hook hands
-// the released session ID to the app layer, which aborts the agent that was
-// working on the card. Like OnMovedToDone it is called without the board
-// lock held, from any entry point.
+// OnStopped, when set, is called after a card is moved from inprogress or
+// blocked back to a waiting column (planning or open) — the "stop the agent"
+// flow. The card's session link is kept (a card back in a waiting column can
+// still show the conversation) and the hook hands the released session ID to
+// the app layer, which aborts the agent that was working on the card. Like
+// OnMovedToDone it is called without the board lock held, from any entry point.
 var OnStopped func(projectID, sessionID string)
 
 // Attachment is a file (usually an image) attached to a card when it is
@@ -352,11 +353,50 @@ func DetachSession(projectID, sessionID string) ([]string, error) {
 		}
 		if hit {
 			changed = append(changed, cards[i].ID)
+			if (cards[i].Column == "blocked" || cards[i].Column == "inprogress") && cards[i].SessionID == "" {
+				// An active card without its session has no run left to answer.
+				// Return it to the waiting queue so it can be started fresh. Done
+				// and review cards retain their terminal/review state.
+				cards[i].Column = "open"
+				cards[i].Status = ""
+				cards[i].StatusText = ""
+			}
 		}
 	}
 	if len(changed) == 0 {
 		return nil, nil
 	}
+	renumber(cards)
+	if err := save(projectID, cards); err != nil {
+		return nil, err
+	}
+	return changed, nil
+}
+
+// RecoverArchivedSession returns an active card whose session was archived to
+// the waiting queue. The historical session link is retained for viewing, but
+// the card no longer consumes an active run slot. Done/review cards unchanged.
+func RecoverArchivedSession(projectID, sessionID string) ([]string, error) {
+	mu.Lock()
+	defer mu.Unlock()
+	cards, err := load(projectID)
+	if err != nil {
+		return nil, err
+	}
+	var changed []string
+	for i := range cards {
+		if cards[i].SessionID != sessionID || (cards[i].Column != "blocked" && cards[i].Column != "inprogress") {
+			continue
+		}
+		cards[i].Column = "open"
+		cards[i].Status = ""
+		cards[i].StatusText = ""
+		changed = append(changed, cards[i].ID)
+	}
+	if len(changed) == 0 {
+		return nil, nil
+	}
+	renumber(cards)
 	if err := save(projectID, cards); err != nil {
 		return nil, err
 	}
@@ -442,8 +482,11 @@ func Add(projectID, title string, o AddOpts) (Card, error) {
 // still view the conversation and unlink it explicitly (a fresh Start
 // replaces the link; deleting the session detaches the card). Moving a
 // card into done fires OnMovedToDone (both after the lock is released).
+// Moving from inprogress or blocked back to a waiting column stops the
+// session. Entering blocked sets its attention status; leaving it clears that
+// status. Runtime status "blocked" remains a distinct provider-failure state.
 func Update(projectID, id string, title *string, column, before, sessionID *string) (Card, error) {
-	card, movedDone, stoppedSession, err := updateLocked(projectID, id, title, column, before, sessionID)
+	card, movedDone, stoppedSession, err := updateLocked(projectID, id, title, column, before, sessionID, "", "")
 	if err == nil && stoppedSession != "" && OnStopped != nil {
 		OnStopped(projectID, stoppedSession)
 	}
@@ -453,7 +496,27 @@ func Update(projectID, id string, title *string, column, before, sessionID *stri
 	return card, err
 }
 
-func updateLocked(projectID, id string, title *string, column, before, sessionID *string) (Card, bool, string, error) {
+// TransitionSessionColumn atomically moves the card linked to sessionID from
+// one expected column to another. The source column and session link are
+// verified under the board lock, so a concurrent move to review/done or a
+// session unlink cannot be overwritten by a late session event. It returns
+// (card, changed, error); changed is false when the card is not in the
+// expected active state.
+func TransitionSessionColumn(projectID, sessionID, from, to string) (Card, bool, error) {
+	card, movedDone, stoppedSession, err := updateLocked(projectID, "", nil, &to, nil, nil, sessionID, from)
+	if err != nil || card.ID == "" {
+		return card, false, err
+	}
+	if stoppedSession != "" && OnStopped != nil {
+		OnStopped(projectID, stoppedSession)
+	}
+	if movedDone && OnMovedToDone != nil {
+		OnMovedToDone(projectID, card)
+	}
+	return card, true, nil
+}
+
+func updateLocked(projectID, id string, title *string, column, before, sessionID *string, attentionSession, attentionFrom string) (Card, bool, string, error) {
 	if column != nil && !validColumn(*column) {
 		return Card{}, false, "", ErrBadColumn
 	}
@@ -465,12 +528,22 @@ func updateLocked(projectID, id string, title *string, column, before, sessionID
 	}
 	idx := -1
 	for i := range cards {
+		if attentionSession != "" {
+			if cards[i].SessionID == attentionSession && cards[i].Column == attentionFrom {
+				idx = i
+				break
+			}
+			continue
+		}
 		if cards[i].ID == id {
 			idx = i
 			break
 		}
 	}
 	if idx < 0 {
+		if attentionSession != "" {
+			return Card{}, false, "", nil
+		}
 		return Card{}, false, "", ErrNotFound
 	}
 	// linking a session is only meaningful for a card that is still waiting
@@ -479,6 +552,7 @@ func updateLocked(projectID, id string, title *string, column, before, sessionID
 	// (clearing a sessionID is always allowed). A waiting card may already
 	// carry a link — a previous run that was moved back — and setting a new
 	// sessionID replaces it: Start always means a fresh session.
+	oldSessionID := cards[idx].SessionID
 	if sessionID != nil && *sessionID != "" {
 		if !IsWaiting(cards[idx].Column) {
 			return Card{}, false, "", ErrBadSession
@@ -492,11 +566,21 @@ func updateLocked(projectID, id string, title *string, column, before, sessionID
 	}
 	movedDone := false
 	stoppedSession := ""
+	if sessionID != nil && *sessionID == "" && oldSessionID != "" && cards[idx].Column == "blocked" && column == nil {
+		stoppedSession = oldSessionID
+	}
 	if column != nil {
 		from := cards[idx].Column
 		to := *column
 		movedDone = to == "done" && from != "done"
 		cards[idx].Column = to
+		if to == "blocked" && from != "blocked" && cards[idx].Status != "blocked" {
+			cards[idx].Status = "waiting"
+			cards[idx].StatusText = "waiting for user input"
+		} else if from == "blocked" && to != "blocked" && cards[idx].Status == "waiting" {
+			cards[idx].Status = ""
+			cards[idx].StatusText = ""
+		}
 		// leaving a waiting column consumes the start schedule: the card is
 		// no longer waiting, whether it was started by hand, by the
 		// scheduler, or by a done-link trigger
@@ -504,26 +588,26 @@ func updateLocked(projectID, id string, title *string, column, before, sessionID
 			cards[idx].StartAt = 0
 		}
 		// returning to a waiting column stops the card: the released
-		// session's agent is aborted — from inprogress (the stop flow) or
-		// from review (dragged back). The session link itself is KEPT so the
-		// user can still open the conversation that worked on the card
-		// (View button) and unlink it explicitly; a fresh Start replaces the
-		// link with a new session, and deleting the session detaches the
-		// card (DetachSession).
-		if (from == "inprogress" || from == "review") && IsWaiting(to) && cards[idx].SessionID != "" {
-			stoppedSession = cards[idx].SessionID
+		// session's agent is aborted — from inprogress (the stop flow),
+		// blocked (the user stopped while answering), or review (dragged
+		// back). The session link itself is KEPT so the user can still open
+		// the conversation that worked on the card (View button) and unlink
+		// it explicitly; a fresh Start replaces the link with a new session,
+		// and deleting the session detaches the card (DetachSession).
+		if (from == "inprogress" || from == "blocked" || from == "review") && IsWaiting(to) && oldSessionID != "" {
+			stoppedSession = oldSessionID
 		}
 		// target column in display order, without the moved card
 		col := inColumn(cards, to)
 		for i := range col {
-			if col[i].ID == id {
+			if col[i].ID == cards[idx].ID {
 				col = append(col[:i], col[i+1:]...)
 				break
 			}
 		}
 		// insertion position: before the `before` card, else at the end
 		pos := len(col)
-		if before != nil && *before != "" && *before != id {
+		if before != nil && *before != "" && *before != cards[idx].ID {
 			for i, c := range col {
 				if c.ID == *before {
 					pos = i
@@ -545,6 +629,13 @@ func updateLocked(projectID, id string, title *string, column, before, sessionID
 		if from != to {
 			renumber(cards) // densify the column the card left
 		}
+	} else if stoppedSession != "" {
+		// Explicitly unlinking a blocked card is also a stop/recover action;
+		// otherwise it would remain blocked forever with no session to answer.
+		cards[idx].Column = "open"
+		cards[idx].Status = ""
+		cards[idx].StatusText = ""
+		renumber(cards)
 	}
 	if err := save(projectID, cards); err != nil {
 		return Card{}, false, "", err
@@ -715,6 +806,48 @@ func SetRuntime(projectID, id string, rt Runtime) (Card, bool, error) {
 		return card, false, nil
 	}
 	return card, err == nil, err
+}
+
+// SetSessionRuntime stores a live status snapshot only if the card is still
+// linked to sessionID and remains in one of the allowed columns. The check and
+// write happen under the board lock, so a late event cannot update a card in a
+// different column or one re-linked to another session meanwhile. Callers
+// choose the allowed columns: Done is included for a current linked run because
+// moving a card there does not abort its session.
+func SetSessionRuntime(projectID, sessionID string, columns []string, rt Runtime) (Card, bool, error) {
+	allowed := map[string]bool{}
+	for _, column := range columns {
+		allowed[column] = true
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	cards, err := load(projectID)
+	if err != nil {
+		return Card{}, false, err
+	}
+	for i := range cards {
+		c := &cards[i]
+		if c.SessionID != sessionID && c.ReviewSessionID != sessionID {
+			continue
+		}
+		if !allowed[c.Column] {
+			return *c, false, nil
+		}
+		if c.Status == rt.Status && c.StatusText == rt.StatusText && c.StartedAt == rt.StartedAt &&
+			c.Cost == rt.Cost && c.Tokens == rt.Tokens {
+			return *c, false, nil
+		}
+		c.Status = rt.Status
+		c.StatusText = rt.StatusText
+		c.StartedAt = rt.StartedAt
+		c.Cost = rt.Cost
+		c.Tokens = rt.Tokens
+		if err := save(projectID, cards); err != nil {
+			return Card{}, false, err
+		}
+		return *c, true, nil
+	}
+	return Card{}, false, nil
 }
 
 // errUnchanged is the sentinel Edit fn returns when the runtime snapshot is

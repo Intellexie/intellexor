@@ -237,6 +237,30 @@ func TestBoardImportValidation(t *testing.T) {
 	}
 }
 
+// Imported blocked cards have no live session (session refs never survive an
+// import), so they return to open instead of becoming permanently stranded.
+func TestBoardImportRecoversBlockedCards(t *testing.T) {
+	projectID := setup(t)
+	payload := &ExportPayload{
+		Format:  BoardExportFormat,
+		Version: 1,
+		Cards: []Card{{
+			ID: "1", Title: "Needs input", Column: "blocked", SessionID: "ses_old",
+			Status: "waiting", StatusText: "waiting for user input",
+		}},
+	}
+	if _, err := Import(projectID, payload, ImportReplace); err != nil {
+		t.Fatal(err)
+	}
+	cards, err := Get(projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cards) != 1 || cards[0].Column != "open" || cards[0].SessionID != "" || cards[0].Status != "" {
+		t.Fatalf("imported blocked card = %+v, want clean open card", cards)
+	}
+}
+
 // A hand-edited file with a dangling done-link must not crash the import:
 // the link is dropped when its target is not part of the board.
 func TestBoardImportDropsDanglingLinks(t *testing.T) {

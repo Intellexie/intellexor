@@ -88,7 +88,7 @@ func (q QuestionTool) Run(c *Ctx, args json.RawMessage) (Result, error) {
 		qs = append(qs, question.Q{Question: qq.Question, Header: qq.Header, Options: opts, Multiple: qq.Multiple})
 	}
 	toolRef := &session.ToolCallRef{MessageID: c.MessageID, CallID: c.CallID}
-	answers, err := q.Svc.Ask(c.Ctx, c.SessionID, qs, toolRef)
+	answers, err := q.Svc.AskRun(c.Ctx, c.SessionID, c.RunID, qs, toolRef)
 	if err != nil {
 		return Result{}, err
 	}

@@ -174,6 +174,12 @@ func (i *Instance) Compact(s *session.Session, providerID, modelID string) (sess
 	l.Lock()
 	defer l.Unlock()
 
+	fresh, err := i.Mgr.Find(s.ID)
+	if err != nil {
+		return session.WithParts{}, err
+	}
+	*s = *fresh
+
 	pid, mid := providerID, modelID
 	if pid == "" && s.Model != nil {
 		pid, mid = s.Model.ProviderID, s.Model.ID
@@ -214,14 +220,14 @@ func (i *Instance) Compact(s *session.Session, providerID, modelID string) (sess
 	// The auto path never gets here — it calls compactLocked directly with
 	// the prompt loop's already-registered cancel.
 	ctx, cancel := context.WithCancel(context.Background())
-	i.setCancel(s.ID, cancel)
-	defer func() { cancel(); i.clearCancel(s.ID) }()
+	runID := i.beginRun(s.ID, cancel)
+	defer func() { cancel(); i.clearCancel(s.ID, runID) }()
 	// An explicitly requested compaction model may differ from the
 	// conversation's model — its prefix cache is cold either way, so use the
 	// dedicated summarize prompt. The fallback path compacts with the
 	// conversation's own model; there the request mirrors the step request
 	// so vLLM's prefix cache covers the replayed history (compactLocked).
-	return i.compactLocked(ctx, s, resolved, model, agentName, providerID == "" && modelID == "")
+	return i.compactLocked(ctx, s, resolved, model, agentName, providerID == "" && modelID == "", runID)
 }
 
 // compactLocked summarizes the conversation into a `summary: true` assistant
@@ -231,7 +237,7 @@ func (i *Instance) Compact(s *session.Session, providerID, modelID string) (sess
 // request reuses the step request's system prompt and tools — token-identical
 // to the previous step up to the trailing summarize ask, letting vLLM's
 // prefix cache serve the whole history instead of re-prefilling it.
-func (i *Instance) compactLocked(ctx context.Context, s *session.Session, resolved *provider.Resolved, model provider.Model, agentName string, mirrorStep bool) (session.WithParts, error) {
+func (i *Instance) compactLocked(ctx context.Context, s *session.Session, resolved *provider.Resolved, model provider.Model, agentName string, mirrorStep bool, runID uint64) (session.WithParts, error) {
 	// show a busy indicator while compacting (opencode flips its status line
 	// to "compacting session"). The auto path runs inside the prompt loop,
 	// which already published a busy status — only the standalone manual
@@ -239,7 +245,7 @@ func (i *Instance) compactLocked(ctx context.Context, s *session.Session, resolv
 	// the UI can label it instead of showing a generic Thinking row.
 	standalone := !i.statusBusy(s.ID)
 	if standalone {
-		i.SetStatus(s.ID, StatusInfo{"type": "compact"})
+		i.SetRunStatus(s.ID, runID, StatusInfo{"type": "compact"})
 	}
 	// flag the session as compacting so clients can show it
 	// (opencode sets session.time.compacting)
@@ -250,7 +256,7 @@ func (i *Instance) compactLocked(ctx context.Context, s *session.Session, resolv
 	}
 	defer func() {
 		if standalone {
-			i.clearStatus(s.ID) // no session.idle: a finished compaction is silent
+			i.clearRunStatus(s.ID, runID) // no session.idle: a finished compaction is silent
 		}
 		if fresh, err := i.Mgr.Update(s.ID, func(u *session.Session) { u.Time.Compacting = nil }); err == nil {
 			*s = *fresh
@@ -460,7 +466,7 @@ func (i *Instance) appendResumeMessage(s *session.Session, resolved *provider.Re
 // window minus its reserve, summarize and continue from the summary — while
 // the summary request is guaranteed to still fit. Called before each step of
 // the prompt loop; a failed summary leaves history untouched.
-func (i *Instance) autoCompact(ctx context.Context, s *session.Session, resolved *provider.Resolved, model provider.Model, agentName string) {
+func (i *Instance) autoCompact(ctx context.Context, s *session.Session, resolved *provider.Resolved, model provider.Model, agentName string, runID uint64) {
 	cfg := compactionCfg(i.Directory)
 	if cfg != nil && cfg.Auto != nil && !*cfg.Auto {
 		return
@@ -485,7 +491,7 @@ func (i *Instance) autoCompact(ctx context.Context, s *session.Session, resolved
 	}
 	// auto compaction always runs on the conversation's own model — mirror
 	// the step request so the replayed history hits vLLM's prefix cache
-	res, err := i.compactLocked(ctx, s, resolved, model, agentName, true)
+	res, err := i.compactLocked(ctx, s, resolved, model, agentName, true, runID)
 	if err != nil {
 		return
 	}

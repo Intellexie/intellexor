@@ -93,6 +93,19 @@ func New(defaultDir string, version string) *Server {
 	return &Server{DefaultDir: abs, Version: version, instances: map[string]*app.Instance{}, creating: map[string]chan struct{}{}}
 }
 
+// Instances returns a snapshot of the already-created runtimes. It never
+// creates an instance as a side effect; question routing uses it to find a
+// pending request owned by another directory of the same project.
+func (s *Server) Instances() []*app.Instance {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*app.Instance, 0, len(s.instances))
+	for _, in := range s.instances {
+		out = append(out, in)
+	}
+	return out
+}
+
 func (s *Server) Instance(dir string) *app.Instance {
 	if dir == "" {
 		dir = s.DefaultDir
@@ -222,7 +235,12 @@ func (s *Server) resolveSession(r *http.Request, id string) (*app.Instance, *ses
 	all := in.Mgr.ListAll()
 	for _, sess := range all {
 		if sess.ID == id {
-			in := s.Instance(sess.Directory)
+			directory := sess.Directory
+			if owner := app.InstanceForSession(sess.ID, directory); owner != nil {
+				in = owner
+			} else {
+				in = s.Instance(directory)
+			}
 			return in, s.recordTimezone(in, sess, r), nil
 		}
 	}

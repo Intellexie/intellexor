@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Intellexie/intellexor/internal/app"
 	"github.com/Intellexie/intellexor/internal/auth"
 	"github.com/Intellexie/intellexor/internal/config"
 	"github.com/Intellexie/intellexor/internal/provider"
@@ -116,9 +117,37 @@ func (s *Server) replySessionPermission(w http.ResponseWriter, r *http.Request) 
 	return nil
 }
 
+func (s *Server) questionInstance(r *http.Request, requestID string) *app.Instance {
+	in := s.Instance(directoryOf(r))
+	projectID := projectIDOf(in.Directory)
+	if _, ok := in.Quest.Find(requestID); ok {
+		return in
+	}
+	// The request may belong to another instance of the same project (an
+	// isolated card starts through its parent but lives in a worktree). Reply
+	// on the instance holding the request; routing by session directory could
+	// select a different service and lose the answer.
+	for _, candidate := range s.Instances() {
+		if projectIDOf(candidate.Directory) != projectID {
+			continue
+		}
+		if _, ok := candidate.Quest.Find(requestID); ok {
+			return candidate
+		}
+	}
+	return in
+}
+
 func (s *Server) listQuestions(w http.ResponseWriter, r *http.Request) *apiError {
 	in := s.Instance(directoryOf(r))
-	reqs := in.Quest.Pending()
+	projectID := projectIDOf(in.Directory)
+	var reqs []question.Request
+	for _, candidate := range s.Instances() {
+		if projectIDOf(candidate.Directory) != projectID {
+			continue
+		}
+		reqs = append(reqs, candidate.Quest.Pending()...)
+	}
 	if reqs == nil {
 		reqs = []question.Request{}
 	}
@@ -127,7 +156,7 @@ func (s *Server) listQuestions(w http.ResponseWriter, r *http.Request) *apiError
 }
 
 func (s *Server) replyQuestion(w http.ResponseWriter, r *http.Request) *apiError {
-	in := s.Instance(directoryOf(r))
+	in := s.questionInstance(r, r.PathValue("requestID"))
 	var body struct {
 		Answers [][]string `json:"answers"`
 	}
@@ -142,7 +171,7 @@ func (s *Server) replyQuestion(w http.ResponseWriter, r *http.Request) *apiError
 }
 
 func (s *Server) rejectQuestion(w http.ResponseWriter, r *http.Request) *apiError {
-	in := s.Instance(directoryOf(r))
+	in := s.questionInstance(r, r.PathValue("requestID"))
 	sessionID, err := in.Quest.Reject(r.PathValue("requestID"))
 	if err != nil {
 		return notFound("Question not found: " + r.PathValue("requestID"))

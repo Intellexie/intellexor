@@ -159,6 +159,11 @@ func TestBoardContextByAgent(t *testing.T) {
 	if !strings.Contains(bc, "implement it end to end") {
 		t.Fatalf("build board context missing implementation guidance:\n%s", bc)
 	}
+	for _, want := range []string{"move this card to the blocked column", "Stop work until the user responds", "move the card back to inprogress", "Never move a done card back to inprogress"} {
+		if !strings.Contains(bc, want) {
+			t.Fatalf("board context missing %q:\n%s", want, bc)
+		}
+	}
 }
 
 // A config-defined agent is converted into a runtime AgentDef: it resolves

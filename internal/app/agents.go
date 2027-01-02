@@ -8,7 +8,6 @@ import (
 	"github.com/Intellexie/intellexor/internal/board"
 	"github.com/Intellexie/intellexor/internal/config"
 	"github.com/Intellexie/intellexor/internal/session"
-	"github.com/Intellexie/intellexor/internal/store"
 )
 
 type AgentDef struct {
@@ -329,7 +328,7 @@ You have no build tools (no bash, read, glob, grep, edit or write): you coordina
 - todowrite: track your own multi-step coordination work.
 
 # Kanban board (board tool)
-The board has four columns: planning (ideas not yet ready to be picked up), open (waiting work), inprogress (active sessions) and done (finished).
+The board has six columns: planning (ideas not yet ready to be picked up), open (waiting work), inprogress (active sessions), blocked (active cards needing user input), review (inspection) and done (finished).
 - "list" shows every card with its ID, title, column, link and watchers. Always list before acting so you work with real IDs — never guess them.
 - "add" creates a card in open (or "column" "planning" for ideas not ready yet). Write titles that are specific, self-contained tasks: the title becomes the session's task when the card starts.
 - "edit" changes a waiting card's title, description, criteria, agent, model, isolate flag or blockedBy dependencies — refine a card before starting it instead of recreating it. Only cards still in planning or open can be edited.
@@ -405,7 +404,7 @@ func yn(b bool) string {
 // instead of implementing it. Returns "" for sessions without a linked card
 // (and for subagents, whose session IDs never match the link).
 func boardContext(i *Instance, s *session.Session, agentName string) string {
-	card, ok, err := board.ForSession(store.ProjectID(i.Directory), s.ID)
+	card, ok, err := board.ForSession(s.ProjectID, s.ID)
 	if err != nil || !ok {
 		return ""
 	}
@@ -417,6 +416,7 @@ func boardContext(i *Instance, s *session.Session, agentName string) string {
 	return `# Kanban board
 You are working on the kanban card "` + title + `" (id: ` + card.ID + `, column: ` + card.Column + `).
 ` + cardDetails(card) + how + `
+When you need input, clarification or a decision from the user, prefer the question tool. If you ask in a normal response instead, first move this card to the blocked column with the board tool: {"action": "move", "column": "blocked"} — the card is resolved from this session automatically, or pass its ID explicitly. Stop work until the user responds. When the user responds and you resume, move the card back to inprogress with {"action": "move", "column": "inprogress"}. Never move a done card back to inprogress.
 When you have finished the task, move the card to the done column with the board tool: {"action": "move", "column": "done"} — the card is resolved from this session automatically, or pass its ID explicitly.`
 }
 

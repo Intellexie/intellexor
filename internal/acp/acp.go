@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Intellexie/intellexor/internal/app"
 	"github.com/Intellexie/intellexor/internal/server"
 	"github.com/Intellexie/intellexor/internal/session"
 )
@@ -291,7 +292,11 @@ func (c *conn) notification(method string, params json.RawMessage) {
 		}
 		_ = json.Unmarshal(params, &p)
 		if sess, ok := c.sessionByID(p.SessionID); ok {
-			c.srv.Instance(sess.Directory).Abort(sess.ID)
+			inst := c.srv.Instance(sess.Directory)
+			if owner := app.InstanceForSession(sess.ID, sess.Directory); owner != nil {
+				inst = owner
+			}
+			inst.Abort(sess.ID)
 		}
 	case "cancel":
 		// whole-connection cancel: abort all sessions of this connection
@@ -302,7 +307,11 @@ func (c *conn) notification(method string, params json.RawMessage) {
 		}
 		c.smu.Unlock()
 		for _, s := range list {
-			c.srv.Instance(s.Directory).Abort(s.ID)
+			inst := c.srv.Instance(s.Directory)
+			if owner := app.InstanceForSession(s.ID, s.Directory); owner != nil {
+				inst = owner
+			}
+			inst.Abort(s.ID)
 		}
 	}
 }

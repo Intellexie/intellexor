@@ -9,7 +9,6 @@ import (
 	"github.com/Intellexie/intellexor/internal/board"
 	"github.com/Intellexie/intellexor/internal/config"
 	"github.com/Intellexie/intellexor/internal/session"
-	"github.com/Intellexie/intellexor/internal/store"
 	"github.com/Intellexie/intellexor/internal/util"
 	"github.com/Intellexie/intellexor/internal/worktree"
 )
@@ -28,10 +27,15 @@ import (
 // status change. It is the single hook that keeps cards in sync with their
 // sessions: live status, the review→inprogress transition when work
 // resumes, and the review agent's findings. Cheap no-op for sessions
-// without a card.
-func onSessionStatus(i *Instance, sessionID string, st StatusInfo) {
+// without a card. runID is the generation validated by setStatus; zero is
+// accepted for external status calls.
+func onSessionStatus(i *Instance, sessionID string, runID uint64, st StatusInfo) {
 	typ, _ := st["type"].(string)
-	projectID := store.ProjectID(i.Directory)
+	s, err := i.Mgr.Find(sessionID)
+	if err != nil || sessionArchived(s) {
+		return
+	}
+	projectID := s.ProjectID
 	cards, err := board.Get(projectID)
 	if err != nil {
 		return
@@ -39,11 +43,65 @@ func onSessionStatus(i *Instance, sessionID string, st StatusInfo) {
 	for _, c := range cards {
 		switch {
 		case c.SessionID == sessionID:
-			syncWorkerCard(i, projectID, c, sessionID, typ)
+			syncWorkerCard(i, projectID, c, s, runID, typ)
 		case c.ReviewSessionID == sessionID:
-			syncReviewCard(i, projectID, c, sessionID, typ)
+			syncReviewCard(i, projectID, c, sessionID, runID, typ)
 		}
 	}
+}
+
+// reconcileCardAttention aligns the active worker card with a committed
+// question change. A pending question moves only an inprogress card to
+// blocked; the last actual answer returns a blocked card to inprogress.
+// Dismissal/cancellation is handled separately and never calls the unblock
+// branch. Done/review/waiting cards and archived sessions are not transitioned.
+func reconcileCardAttention(i *Instance, sessionID string, pending bool) {
+	s, err := i.Mgr.Find(sessionID)
+	if err != nil || sessionArchived(s) || s.ParentID != "" {
+		return
+	}
+	from, to := "inprogress", "blocked"
+	if !pending {
+		from, to = "blocked", "inprogress"
+	}
+	card, changed, err := board.TransitionSessionColumn(s.ProjectID, sessionID, from, to)
+	if err != nil || !changed {
+		return
+	}
+	if card.Column == "blocked" && card.Status != "blocked" {
+		_, _, _ = board.SetSessionRuntime(s.ProjectID, sessionID, []string{"blocked"}, board.Runtime{
+			Status:     "waiting",
+			StatusText: "waiting for user input",
+			StartedAt:  card.StartedAt,
+			Cost:       card.Cost,
+			Tokens:     card.Tokens,
+		})
+	}
+	publishBoardUpdate(i)
+}
+
+// resumeBlockedCard is the explicit-user unblock path. It is deliberately
+// separate from question reconciliation: dismissing or aborting a question
+// must not make the card look active again.
+func resumeBlockedCard(i *Instance, sessionID string) {
+	s, err := i.Mgr.Find(sessionID)
+	if err != nil || sessionArchived(s) || s.ParentID != "" {
+		return
+	}
+	card, changed, err := board.TransitionSessionColumn(s.ProjectID, sessionID, "blocked", "inprogress")
+	if err != nil || !changed {
+		return
+	}
+	_, _, _ = board.SetSessionRuntime(s.ProjectID, sessionID, []string{"inprogress"}, board.Runtime{
+		StartedAt: card.StartedAt,
+		Cost:      card.Cost,
+		Tokens:    card.Tokens,
+	})
+	publishBoardUpdate(i)
+}
+
+func sessionArchived(s *session.Session) bool {
+	return s.Time.Archived != nil && *s.Time.Archived != 0
 }
 
 // syncWorkerCard updates a card whose worker session changed status: on
@@ -51,25 +109,29 @@ func onSessionStatus(i *Instance, sessionID string, st StatusInfo) {
 // review). Going idle never moves the card — the card stays where it is
 // until it is explicitly moved (to review or done) or its session is
 // stopped by moving it back to open.
-func syncWorkerCard(i *Instance, projectID string, c board.Card, sessionID, typ string) {
-	if typ == "busy" {
-		if c.Column == "review" {
-			// work resumed on a card that was waiting in review
-			if _, err := board.Update(projectID, c.ID, nil, strPtr("inprogress"), nil, nil); err != nil {
-				return
-			}
-			c.Column = "inprogress"
-			publishBoardUpdate(i)
-		}
-		syncCardRuntime(i, projectID, c, sessionID)
+func syncWorkerCard(i *Instance, projectID string, c board.Card, s *session.Session, runID uint64, typ string) {
+	if sessionArchived(s) {
 		return
 	}
-	syncCardRuntime(i, projectID, c, sessionID)
+	sessionID := s.ID
+	if typ == "busy" {
+		// Only explicit user work resumes a review card. Automated prompts
+		// (alarms, watchers, etc.) and archived sessions must not reactivate it.
+		if c.Column == "review" && i.isUserRun(sessionID) && !sessionArchived(s) {
+			if updated, changed, err := board.TransitionSessionColumn(projectID, sessionID, "review", "inprogress"); err == nil && changed {
+				c = updated
+				publishBoardUpdate(i)
+			}
+		}
+		syncCardRuntime(i, projectID, c, sessionID, runID)
+		return
+	}
+	syncCardRuntime(i, projectID, c, sessionID, runID)
 }
 
 // syncReviewCard captures the review agent's findings when the review
 // session finishes its turn.
-func syncReviewCard(i *Instance, projectID string, c board.Card, sessionID, typ string) {
+func syncReviewCard(i *Instance, projectID string, c board.Card, sessionID string, runID uint64, typ string) {
 	if typ == "idle" && c.Column == "review" {
 		findings := ""
 		if s, err := i.Mgr.Find(sessionID); err == nil {
@@ -79,39 +141,60 @@ func syncReviewCard(i *Instance, projectID string, c board.Card, sessionID, typ 
 			c, _ = board.Edit(projectID, c.ID, func(cc *board.Card) error { cc.Findings = findings; return nil })
 		}
 	}
-	syncCardRuntime(i, projectID, c, sessionID)
+	syncCardRuntime(i, projectID, c, sessionID, runID)
 }
 
 // syncCardRuntime snapshots the session's live state onto the card: status
 // (waiting when a question or permission is pending, running while busy,
 // idle otherwise) plus cost/tokens. Publishes board.updated only when
-// something actually changed.
-func syncCardRuntime(i *Instance, projectID string, c board.Card, sessionID string) {
-	rt := board.Runtime{StartedAt: c.StartedAt}
-	if s, err := i.Mgr.Find(sessionID); err == nil {
-		rt.Cost = s.Cost
-		if s.Tokens.Total != nil {
-			rt.Tokens = *s.Tokens.Total
+// something actually changed. runID identifies the run that triggered the
+// sync; zero denotes an external status call or a refresh without a run.
+// The live session status is authoritative: preserving the previous snapshot
+// here can leave a busy session's card marked idle.
+func syncCardRuntime(i *Instance, projectID string, c board.Card, sessionID string, runID uint64) {
+	if runID != 0 && !i.isCurrentRun(sessionID, runID) {
+		return
+	}
+	s, err := i.Mgr.Find(sessionID)
+	if err != nil || sessionArchived(s) {
+		return
+	}
+	rt := board.Runtime{StartedAt: c.StartedAt, Cost: s.Cost}
+	if s.Tokens.Total != nil {
+		rt.Tokens = *s.Tokens.Total
+	}
+	columns := []string{"inprogress", "blocked", "review", "open", "planning", "done"}
+	if c.Column == "blocked" {
+		columns = []string{"blocked"}
+		if c.Status == "blocked" || c.Status == "error" {
+			// Preserve a provider failure recorded while the card was waiting
+			// for input; the column and runtime failure are separate states.
+			rt.Status = c.Status
+			rt.StatusText = c.StatusText
+		} else {
+			rt.Status = "waiting"
+			rt.StatusText = "waiting for user input"
+		}
+	} else {
+		switch {
+		case len(i.Perms.Pending(sessionID)) > 0 || questionPending(i, sessionID):
+			rt.Status = "waiting"
+			rt.StatusText = "waiting for input (question or permission)"
+		case i.statusBusy(sessionID):
+			// The live session status is authoritative, including on usage-only
+			// refreshes. A stale card snapshot must never make a busy session
+			// look idle (or vice versa).
+			rt.Status = "running"
+			if rt.StartedAt == 0 {
+				rt.StartedAt = util.Now()
+			}
+		case c.Status == "blocked" || c.Status == "error":
+			// An idle sync after a failure must not wipe the error.
+			rt.Status = c.Status
+			rt.StatusText = c.StatusText
 		}
 	}
-	switch {
-	case len(i.Perms.Pending(sessionID)) > 0 || questionPending(i, sessionID):
-		rt.Status = "waiting"
-		rt.StatusText = "waiting for input (question or permission)"
-	case i.statusBusy(sessionID):
-		rt.Status = "running"
-		if rt.StartedAt == 0 {
-			rt.StartedAt = util.Now()
-		}
-	}
-	// a blocked card stays blocked until new work arrives (the busy branch
-	// above clears it on the next run) — an idle sync after the failure
-	// must not wipe the error
-	if rt.Status == "" && c.Status == "blocked" {
-		rt.Status = "blocked"
-		rt.StatusText = c.StatusText
-	}
-	_, changed, err := board.SetRuntime(projectID, c.ID, rt)
+	_, changed, err := board.SetSessionRuntime(projectID, sessionID, columns, rt)
 	if err == nil && changed {
 		publishBoardUpdate(i)
 	}
@@ -128,16 +211,21 @@ func questionPending(i *Instance, sessionID string) bool {
 
 // refreshCardRuntime re-snapshots the card linked to the session (worker or
 // review session) — called outside status changes, e.g. after a step
-// updates the session's cost/token totals.
-func refreshCardRuntime(i *Instance, sessionID string) {
-	projectID := store.ProjectID(i.Directory)
+// updates the session's cost/token totals. runID prevents an older run's
+// delayed usage write from overwriting a newer run's card state.
+func refreshCardRuntime(i *Instance, sessionID string, runID uint64) {
+	s, err := i.Mgr.Find(sessionID)
+	if err != nil || sessionArchived(s) {
+		return
+	}
+	projectID := s.ProjectID
 	cards, err := board.Get(projectID)
 	if err != nil {
 		return
 	}
 	for _, c := range cards {
 		if c.SessionID == sessionID || c.ReviewSessionID == sessionID {
-			syncCardRuntime(i, projectID, c, sessionID)
+			syncCardRuntime(i, projectID, c, sessionID, runID)
 			return
 		}
 	}
@@ -293,7 +381,9 @@ func ApproveCard(i *Instance, projectID, cardID string) (board.Card, error) {
 	if err != nil {
 		return board.Card{}, err
 	}
-	_, _, _ = board.SetRuntime(projectID, cardID, board.Runtime{})
+	// Done keeps the worker/review session links and does not abort them.
+	// Leave runtime state to the normal generation-checked session sync rather
+	// than forcing an idle snapshot over a run that is still active.
 	publishBoardUpdate(i)
 	return updated, nil
 }
@@ -329,6 +419,10 @@ func RejectCard(i *Instance, projectID, cardID string) (board.Card, error) {
 	// the findings ride along as the next prompt for the card's session
 	if updated.SessionID != "" {
 		if s, err := i.Mgr.Find(updated.SessionID); err == nil {
+			target := InstanceForSession(s.ID, s.Directory)
+			if target == nil {
+				target = i
+			}
 			msg := "The review of this card found issues. Please address them:\n\n"
 			if f := strings.TrimSpace(updated.Findings); f != "" {
 				msg += f
@@ -337,7 +431,7 @@ func RejectCard(i *Instance, projectID, cardID string) (board.Card, error) {
 			}
 			raw, _ := json.Marshal(map[string]any{"type": "text", "text": msg})
 			go func() {
-				_, _ = i.Prompt(s, PromptInput{Agent: s.Agent, Parts: []json.RawMessage{raw}})
+				_, _ = target.Prompt(s, PromptInput{Agent: s.Agent, Parts: []json.RawMessage{raw}})
 			}()
 		}
 	}
@@ -351,17 +445,21 @@ func RejectCard(i *Instance, projectID, cardID string) (board.Card, error) {
 // stops visibly instead of silently dying. Retryable errors are retried
 // forever and never reach this.
 func markCardBlocked(i *Instance, sessionID, errMsg string) {
-	projectID := store.ProjectID(i.Directory)
+	s, err := i.Mgr.Find(sessionID)
+	if err != nil || sessionArchived(s) {
+		return
+	}
+	projectID := s.ProjectID
 	cards, err := board.Get(projectID)
 	if err != nil {
 		return
 	}
 	for _, c := range cards {
-		if c.SessionID != sessionID {
+		if c.SessionID != sessionID || (c.Column != "inprogress" && c.Column != "blocked") {
 			continue
 		}
 		// keep the usage snapshot; only the status changes
-		if _, changed, err := board.SetRuntime(projectID, c.ID, board.Runtime{
+		if _, changed, err := board.SetSessionRuntime(projectID, sessionID, []string{"inprogress", "blocked"}, board.Runtime{
 			Status:     "blocked",
 			StatusText: errMsg,
 			StartedAt:  c.StartedAt,

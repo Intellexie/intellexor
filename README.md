@@ -210,8 +210,8 @@ parallelizable. Use it when you have several independent tasks (or a
 multi-stage pipeline) and want the agent to chew through them while you
 review results as they land.
 
-The board is the first tab in the web UI: five columns (`planning`,
-`open`, `inprogress`, `review`, `done`) of cards stored per project in a
+The board is the first tab in the web UI: six columns (`planning`,
+`open`, `inprogress`, `blocked`, `review`, `done`) of cards stored per project in a
 single JSON file —
 it survives restarts and is shared by every client connected to the same
 project. Card IDs are plain numbers (`1`, `2`, …) so they are easy to
@@ -225,10 +225,18 @@ action `start`) links the card to a fresh agent session, moves it to
 **Agents update the cards they work on.** A session started from a card is
 linked to it, so the agent can move *its own* card without passing an ID:
 when the task is finished it calls the `board` tool with action `move`,
-column `done` — the card is resolved automatically. Agents can also `add`
-follow-up cards, `list` the board, and `watch` cards: a watcher session is
-messaged on behalf of the user as soon as a watched card is marked done
-(watching the card linked to your own session is rejected — you are
+column `done` — the card is resolved automatically. If the agent needs user
+input, the question tool moves an active card to `blocked` automatically;
+when asking in a normal response instead, the agent is instructed to move the
+card to `blocked` itself and back to `inprogress` when the user responds.
+Answering the final pending question unblocks the card immediately; dismissing
+or aborting leaves it blocked until the user explicitly sends a new prompt.
+Done/review cards and archived sessions are never reactivated by these
+automatic transitions. The compact board panel shows Blocked first as
+“Needs Attention”, with count badges on the rail button and Board tab. Agents
+can also `add` follow-up cards, `list` the board, and `watch` cards: a watcher
+session is messaged on behalf of the user as soon as a watched card is marked
+done (watching the card linked to your own session is rejected — you are
 already working on it).
 
 **Auto-triggering cards** — two ways a card starts without anyone clicking:

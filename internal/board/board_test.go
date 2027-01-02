@@ -244,6 +244,78 @@ func TestPlanningColumnBehavesLikeOpen(t *testing.T) {
 	}
 }
 
+// Automatic attention transitions are compare-and-swap: the expected session
+// and source column must still match under the board lock. A late question
+// event therefore cannot pull a finished/review card back into active work.
+func TestTransitionSessionColumnGuardsTerminalCards(t *testing.T) {
+	projectID := setup(t)
+	card, err := Add(projectID, "Guarded", AddOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := "ses-active"
+	if _, err := Update(projectID, card.ID, nil, strPtr("inprogress"), nil, &sess); err != nil {
+		t.Fatal(err)
+	}
+	if updated, changed, err := TransitionSessionColumn(projectID, sess, "inprogress", "blocked"); err != nil || !changed || updated.Column != "blocked" {
+		t.Fatalf("active transition = %+v, %v, %v; want blocked", updated, changed, err)
+	}
+
+	// A concurrent explicit move to done wins; the late answer is a no-op.
+	if _, err := Update(projectID, card.ID, nil, strPtr("done"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := TransitionSessionColumn(projectID, sess, "blocked", "inprogress"); err != nil || changed {
+		t.Fatalf("done card was reactivated: changed=%v err=%v", changed, err)
+	}
+	if c, _ := findCard(projectID, card.ID); c.Column != "done" {
+		t.Fatalf("done card moved to %q", c.Column)
+	}
+
+	// The same guard applies in the other direction and to review cards.
+	if _, changed, err := TransitionSessionColumn(projectID, sess, "inprogress", "blocked"); err != nil || changed {
+		t.Fatalf("done card was blocked: changed=%v err=%v", changed, err)
+	}
+	if _, err := Update(projectID, card.ID, nil, strPtr("review"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := TransitionSessionColumn(projectID, sess, "blocked", "inprogress"); err != nil || changed {
+		t.Fatalf("review card was reactivated: changed=%v err=%v", changed, err)
+	}
+	if c, _ := findCard(projectID, card.ID); c.Column != "review" {
+		t.Fatalf("review card moved to %q", c.Column)
+	}
+}
+
+// Moving a blocked card back to a waiting column stops its session even when
+// the same request clears the session link.
+func TestBlockedStopWithUnlinkFiresOnStopped(t *testing.T) {
+	projectID := setup(t)
+	card, err := Add(projectID, "Stoppable", AddOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := "ses-blocked"
+	if _, err := Update(projectID, card.ID, nil, strPtr("blocked"), nil, &sess); err != nil {
+		t.Fatal(err)
+	}
+	stopped := ""
+	prev := OnStopped
+	OnStopped = func(_, sessionID string) { stopped = sessionID }
+	defer func() { OnStopped = prev }()
+	empty := ""
+	updated, err := Update(projectID, card.ID, nil, strPtr("open"), nil, &empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stopped != sess {
+		t.Fatalf("OnStopped session = %q, want %q", stopped, sess)
+	}
+	if updated.SessionID != "" || updated.Column != "open" {
+		t.Fatalf("updated card = %+v, want open and unlinked", updated)
+	}
+}
+
 // DetachSession clears the session link (and the review-session link) of
 // every card referencing the session — the cleanup that runs when a session
 // is deleted, so no card keeps pointing at a conversation that is gone.
@@ -299,5 +371,152 @@ func TestDetachSession(t *testing.T) {
 	changed, err = DetachSession(projectID, sess)
 	if err != nil || len(changed) != 0 {
 		t.Fatalf("second DetachSession = %v, %v; want none", changed, err)
+	}
+}
+
+// A blocked card whose session is deleted returns to open: there is no run
+// left to answer, and the card must remain startable instead of stranded.
+func TestDetachSessionRecoversBlockedCard(t *testing.T) {
+	projectID := setup(t)
+	card, err := Add(projectID, "Blocked", AddOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := "ses-deleted"
+	if _, err := Update(projectID, card.ID, nil, strPtr("blocked"), nil, &sess); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := SetRuntime(projectID, card.ID, Runtime{Status: "waiting", StatusText: "waiting for user input"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DetachSession(projectID, sess); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := findCard(projectID, card.ID)
+	if c.Column != "open" || c.SessionID != "" || c.Status != "" || c.StatusText != "" {
+		t.Fatalf("recovered card = %+v, want clean open card", c)
+	}
+}
+
+// Explicitly unlinking a blocked card without a column move is also a stop and
+// recovery operation; it must not leave a sessionless card consuming a run slot.
+func TestBlockedUnlinkStopsAndRecoversCard(t *testing.T) {
+	projectID := setup(t)
+	first, err := Add(projectID, "First open", AddOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	card, err := Add(projectID, "Blocked", AddOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	last, err := Add(projectID, "Last open", AddOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := "ses-unlink"
+	if _, err := Update(projectID, card.ID, nil, strPtr("blocked"), nil, &sess); err != nil {
+		t.Fatal(err)
+	}
+	stopped := ""
+	prev := OnStopped
+	OnStopped = func(_, sessionID string) { stopped = sessionID }
+	defer func() { OnStopped = prev }()
+	empty := ""
+	updated, err := Update(projectID, card.ID, nil, nil, nil, &empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stopped != sess || updated.Column != "open" || updated.SessionID != "" || updated.Status != "" {
+		t.Fatalf("unlink result=%+v stopped=%q, want stopped open card", updated, stopped)
+	}
+	cards, err := Get(projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var open []Card
+	for _, c := range cards {
+		if c.Column == "open" {
+			open = append(open, c)
+		}
+	}
+	if len(open) != 3 {
+		t.Fatalf("open cards = %+v, want three", open)
+	}
+	for order, c := range open {
+		if c.Order != order {
+			t.Fatalf("open card %s order = %d, want %d (all: %+v)", c.ID, c.Order, order, open)
+		}
+	}
+	if open[0].ID != first.ID || open[2].ID != last.ID {
+		t.Fatalf("unlink changed relative open order: %+v", open)
+	}
+}
+
+// Recovery after a late answer may find the card back in inprogress. Both
+// active columns recover, while done and review remain lifecycle barriers.
+func TestRecoverArchivedSessionHandlesActiveColumnsOnly(t *testing.T) {
+	projectID := setup(t)
+	for _, column := range []string{"inprogress", "blocked", "done", "review"} {
+		card, err := Add(projectID, column, AddOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess := "ses-" + column
+		if _, err := Update(projectID, card.ID, nil, strPtr(column), nil, &sess); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RecoverArchivedSession(projectID, sess); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := findCard(projectID, card.ID)
+		want := column
+		if column == "inprogress" || column == "blocked" {
+			want = "open"
+		}
+		if got.Column != want {
+			t.Fatalf("%s card recovered to %q, want %q", column, got.Column, want)
+		}
+	}
+}
+
+// Runtime writes are compare-and-swap on session and column. Late events from
+// an old run cannot mutate a done card or a card re-linked to another session.
+func TestSetSessionRuntimeGuardsLateEvents(t *testing.T) {
+	projectID := setup(t)
+	card, err := Add(projectID, "Guarded", AddOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSession := "ses-old"
+	if _, err := Update(projectID, card.ID, nil, strPtr("inprogress"), nil, &oldSession); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := SetSessionRuntime(projectID, oldSession, []string{"inprogress"}, Runtime{Status: "running"}); err != nil || !changed {
+		t.Fatalf("initial runtime update changed=%v err=%v", changed, err)
+	}
+	if _, err := Update(projectID, card.ID, nil, strPtr("done"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := SetSessionRuntime(projectID, oldSession, []string{"inprogress", "blocked"}, Runtime{Status: "waiting"}); err != nil || changed {
+		t.Fatalf("done card accepted late runtime update changed=%v err=%v", changed, err)
+	}
+	if got, _ := findCard(projectID, card.ID); got.Status != "running" {
+		t.Fatalf("done card status overwritten: %+v", got)
+	}
+
+	other := "ses-new"
+	open := "open"
+	if _, err := Update(projectID, card.ID, nil, &open, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Update(projectID, card.ID, nil, nil, nil, &other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Update(projectID, card.ID, nil, strPtr("inprogress"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := SetSessionRuntime(projectID, oldSession, []string{"inprogress"}, Runtime{Status: "blocked"}); err != nil || changed {
+		t.Fatalf("re-linked card accepted old session update changed=%v err=%v", changed, err)
 	}
 }
